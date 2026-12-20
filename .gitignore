@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local training outputs (benchmarks/ is committed)
+runs/
+results/
+
+# OS / editors
+.DS_Store
+*.swp
+.idea/
+.vscode/

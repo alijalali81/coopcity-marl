@@ -1,0 +1,404 @@
+"""CoopCity: a cooperative city-logistics testbed for multi-agent RL.
+
+The city is a small road grid with three factories and four shops. A team of
+trucks must pick up crates at factories and deliver them to shops before the
+episode deadline. All agents receive the same team reward, so the task tests
+coordination, routing, and credit assignment.
+
+This module is the *reference* implementation. The Unity ML-Agents scene in
+``unity/CoopCity`` mirrors the same observation, action, reward, and episode
+semantics so policies and metrics can be compared across the two runtimes.
+
+API (Gymnasium-like but batched over agents)::
+
+    obs, state = env.reset(seed=0)
+    obs, state, rewards, dones, info = env.step(actions)
+
+``obs`` has shape ``(num_agents, obs_dim)``, ``state`` has shape
+``(state_dim,)``, and ``rewards``/``dones`` have shape ``(num_agents,)``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+
+# Actions: stay, north (row - 1), south (row + 1), west (col - 1), east (col + 1),
+# interact. Interact is context-sensitive: load at a factory, unload at a shop.
+ACTION_NAMES = ("stay", "north", "south", "west", "east", "interact")
+NUM_ACTIONS = len(ACTION_NAMES)
+MOVE_DELTAS = np.array(
+    [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1], [0, 0]], dtype=np.int64
+)
+
+# 12x12 city. '#' is a building block, '.' is road, 'F' is a factory and 'S' is
+# a shop. The road network is a full lattice, so every entity is reachable.
+DEFAULT_MAP = (
+    "############",
+    "#..........#",
+    "#.##.##.##.#",
+    "#.##.##.##.#",
+    "#..........#",
+    "#.##.##.##.#",
+    "#.##.##.##.#",
+    "#..........#",
+    "#.##.##.##.#",
+    "#.##.##.##.#",
+    "#..........#",
+    "############",
+)
+
+# Fixed entity locations on road cells. Keeping the layout fixed makes the
+# benchmark reproducible; demand, agent order, and collision tie-breaks are
+# randomized per episode.
+DEFAULT_FACTORIES = ((1, 4), (1, 7), (4, 1))
+DEFAULT_SHOPS = ((10, 4), (10, 7), (7, 10), (4, 10))
+DEFAULT_STARTS = ((1, 1), (1, 10), (10, 1))
+
+
+@dataclass
+class CityConfig:
+    """Configuration shared by the Python twin and the Unity scene."""
+
+    num_agents: int = 3
+    capacity: int = 2
+    max_steps: int = 120
+    shop_demand_min: int = 1
+    shop_demand_max: int = 3
+    delivery_reward: float = 1.0
+    pickup_reward: float = 0.1
+    step_penalty: float = 0.005
+    invalid_penalty: float = 0.02
+    shaping_coef: float = 0.03
+    completion_bonus: float = 2.0
+    seed: int = 0
+    map_rows: tuple[str, ...] = field(default=DEFAULT_MAP)
+    factories: tuple[tuple[int, int], ...] = field(default=DEFAULT_FACTORIES)
+    shops: tuple[tuple[int, int], ...] = field(default=DEFAULT_SHOPS)
+    starts: tuple[tuple[int, int], ...] = field(default=DEFAULT_STARTS)
+
+    def __post_init__(self) -> None:
+        if len(self.starts) < self.num_agents:
+            raise ValueError("starts must provide at least num_agents cells")
+        if len(self.map_rows) != len(self.map_rows[0]):
+            raise ValueError("map_rows must be square in this benchmark")
+        if self.capacity < 1:
+            raise ValueError("capacity must be >= 1")
+        if self.max_steps < 1:
+            raise ValueError("max_steps must be >= 1")
+
+
+class CoopCityEnv:
+    """Cooperative city-logistics environment with shared team rewards."""
+
+    def __init__(self, config: Optional[CityConfig] = None, **kwargs) -> None:
+        self.cfg = config or CityConfig(**kwargs)
+        self.rows = len(self.cfg.map_rows)
+        self.cols = len(self.cfg.map_rows[0])
+        self.walkable = np.array(
+            [[ch != "#" for ch in row] for row in self.cfg.map_rows], dtype=bool
+        )
+        self.factories = tuple(self.cfg.factories)
+        self.shops = tuple(self.cfg.shops)
+        self.num_agents = self.cfg.num_agents
+
+        # Validate entities and starts.
+        for cell in (*self.factories, *self.shops, *self.cfg.starts):
+            if not self.is_walkable(cell):
+                raise ValueError(f"entity/start cell {cell} is not walkable")
+
+        self.obs_dim = self._observation_size()
+        self.state_dim = self.num_agents * self.obs_dim + len(self.shops) + 1
+        self.max_demand = self.cfg.shop_demand_max
+
+        self._rng = np.random.default_rng(self.cfg.seed)
+        self.agent_pos = np.zeros((self.num_agents, 2), dtype=np.int64)
+        self.cargo = np.zeros(self.num_agents, dtype=np.int64)
+        self.demand = np.zeros(len(self.shops), dtype=np.int64)
+        self.initial_demand = 0
+        self.step_count = 0
+        self.done = False
+        self._episode = 0
+
+    # ------------------------------------------------------------------ geometry
+    def is_walkable(self, cell: tuple[int, int]) -> bool:
+        r, c = int(cell[0]), int(cell[1])
+        return 0 <= r < self.rows and 0 <= c < self.cols and bool(self.walkable[r, c])
+
+    def is_occupied(self, cell: tuple[int, int], agent_index: int) -> bool:
+        for j in range(self.num_agents):
+            if j == agent_index:
+                continue
+            if tuple(self.agent_pos[j]) == (int(cell[0]), int(cell[1])):
+                return True
+        return False
+
+    def _shop_index(self, cell: tuple[int, int]) -> int:
+        try:
+            return self.shops.index(cell)
+        except ValueError:
+            return -1
+
+    @staticmethod
+    def _manhattan(a: tuple[int, int], b: tuple[int, int]) -> int:
+        return abs(int(a[0]) - int(b[0])) + abs(int(a[1]) - int(b[1]))
+
+    # ------------------------------------------------------------------- spaces
+    def _observation_size(self) -> int:
+        # own row/col/cargo, four context flags, nearest-target offset,
+        # factory offsets, shop offsets+demand, other-agent offsets+cargo,
+        # step fraction and remaining-demand fraction.
+        return 9 + 2 * len(self.factories) + 3 * len(self.shops) + 3 * (self.num_agents - 1) + 2
+
+    def observation(self, agent_index: int) -> np.ndarray:
+        r, c = int(self.agent_pos[agent_index][0]), int(self.agent_pos[agent_index][1])
+        pos = (r, c)
+        denom_r = max(self.rows - 1, 1)
+        denom_c = max(self.cols - 1, 1)
+        at_factory = pos in self.factories
+        shop_index = self._shop_index(pos)
+        at_shop = shop_index >= 0
+        can_pickup = at_factory and self.cargo[agent_index] < self.cfg.capacity
+        can_deliver = (
+            at_shop
+            and self.cargo[agent_index] > 0
+            and self.demand[shop_index] > 0
+        )
+        target = self._target(agent_index)
+        if target is None:
+            target_dr, target_dc = 0.0, 0.0
+        else:
+            target_dr = (target[0] - r) / denom_r
+            target_dc = (target[1] - c) / denom_c
+        parts: list[float] = [
+            r / denom_r,
+            c / denom_c,
+            self.cargo[agent_index] / self.cfg.capacity,
+            float(at_factory),
+            float(at_shop),
+            float(can_pickup),
+            float(can_deliver),
+            target_dr,
+            target_dc,
+        ]
+        for fr, fc in self.factories:
+            parts.extend(((fr - r) / denom_r, (fc - c) / denom_c))
+        for j, (sr, sc) in enumerate(self.shops):
+            parts.extend(
+                (
+                    (sr - r) / denom_r,
+                    (sc - c) / denom_c,
+                    self.demand[j] / max(self.max_demand, 1),
+                )
+            )
+        for j in range(self.num_agents):
+            if j == agent_index:
+                continue
+            orow, ocol = self.agent_pos[j]
+            parts.extend(
+                (
+                    (orow - r) / denom_r,
+                    (ocol - c) / denom_c,
+                    self.cargo[j] / self.cfg.capacity,
+                )
+            )
+        parts.append(self.step_count / self.cfg.max_steps)
+        parts.append(self.remaining_demand / max(self.initial_demand, 1))
+        return np.asarray(parts, dtype=np.float32)
+
+    def observations(self) -> np.ndarray:
+        return np.stack([self.observation(i) for i in range(self.num_agents)])
+
+    def global_state(self) -> np.ndarray:
+        return np.concatenate(
+            [
+                self.observations().reshape(-1),
+                self.demand.astype(np.float32) / max(self.max_demand, 1),
+                np.asarray([self.step_count / self.cfg.max_steps], dtype=np.float32),
+            ]
+        ).astype(np.float32)
+
+    @property
+    def remaining_demand(self) -> int:
+        return int(self.demand.sum())
+
+    # ------------------------------------------------------------------ episodes
+    def reset(self, seed: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        self._episode += 1
+        self.demand = self._rng.integers(
+            self.cfg.shop_demand_min,
+            self.cfg.shop_demand_max + 1,
+            size=len(self.shops),
+            dtype=np.int64,
+        )
+        self.initial_demand = int(self.demand.sum())
+        self.agent_pos = np.asarray(self.cfg.starts[: self.num_agents], dtype=np.int64)
+        self.cargo = np.zeros(self.num_agents, dtype=np.int64)
+        self.step_count = 0
+        self.done = False
+        return self.observations(), self.global_state()
+
+    def _target_cells(self, agent_index: int) -> list[tuple[int, int]]:
+        """Cells that currently count as sensible targets for potential shaping."""
+        if self.cargo[agent_index] > 0:
+            return [
+                self.shops[j] for j in range(len(self.shops)) if self.demand[j] > 0
+            ]
+        return list(self.factories)
+
+    def _target(self, agent_index: int) -> Optional[tuple[int, int]]:
+        """Nearest sensible target: a demanding shop if loaded, else a factory."""
+        candidates = self._target_cells(agent_index)
+        if not candidates:
+            return None
+        pos = tuple(self.agent_pos[agent_index])
+        return min(candidates, key=lambda cell: self._manhattan(pos, cell))
+
+    def _target_distance(
+        self, agent_index: int, cells: list[tuple[int, int]]
+    ) -> Optional[int]:
+        if not cells:
+            return None
+        pos = tuple(self.agent_pos[agent_index])
+        return min(self._manhattan(pos, cell) for cell in cells)
+
+    def step(
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+        actions = np.asarray(actions, dtype=np.int64).reshape(-1)
+        if actions.shape[0] != self.num_agents:
+            raise ValueError(
+                f"expected {self.num_agents} actions, got {actions.shape[0]}"
+            )
+        if self.done:
+            raise RuntimeError("step() called on a finished episode; call reset()")
+
+        team_reward = 0.0
+        delivered = 0
+        blocked = 0
+        invalid = 0
+
+        # Shaping uses the target set that was relevant *before* the action,
+        # so picking up or delivering does not itself create a potential jump.
+        # The distance is to the nearest cell in that set, which avoids
+        # arbitrary tie-breaking between equidistant targets.
+        target_sets = [self._target_cells(i) for i in range(self.num_agents)]
+        old_distances = [
+            self._target_distance(i, target_sets[i])
+            for i in range(self.num_agents)
+        ]
+
+        # Resolve movements in a random order without ever allowing two agents
+        # to share a cell. Every current position is treated as occupied; an
+        # accepted mover vacates its old cell, and a blocked mover keeps its
+        # cell occupied. This allows a following move only if the leading
+        # agent has already moved out in this step.
+        moving = [i for i, a in enumerate(actions) if 1 <= int(a) <= 4]
+        occupied = {
+            (int(self.agent_pos[i][0]), int(self.agent_pos[i][1]))
+            for i in range(self.num_agents)
+        }
+        order = self._rng.permutation(len(moving)) if moving else []
+        for order_index in order:
+            i = moving[int(order_index)]
+            delta = MOVE_DELTAS[int(actions[i])]
+            old_cell = (int(self.agent_pos[i][0]), int(self.agent_pos[i][1]))
+            target = (old_cell[0] + int(delta[0]), old_cell[1] + int(delta[1]))
+            if self.is_walkable(target) and target not in occupied:
+                occupied.discard(old_cell)
+                occupied.add(target)
+                self.agent_pos[i] = target
+            else:
+                blocked += 1
+                team_reward -= self.cfg.invalid_penalty
+
+        # Interact and stay actions.
+        for i, action in enumerate(actions):
+            action = int(action)
+            pos = (int(self.agent_pos[i][0]), int(self.agent_pos[i][1]))
+            if action == 5:
+                if pos in self.factories:
+                    if self.cargo[i] < self.cfg.capacity:
+                        self.cargo[i] += 1
+                        team_reward += self.cfg.pickup_reward
+                    else:
+                        invalid += 1
+                        team_reward -= self.cfg.invalid_penalty
+                elif pos in self.shops:
+                    shop_index = self.shops.index(pos)
+                    if self.cargo[i] > 0 and self.demand[shop_index] > 0:
+                        amount = int(
+                            min(self.cargo[i], self.demand[shop_index])
+                        )
+                        self.cargo[i] -= amount
+                        self.demand[shop_index] -= amount
+                        delivered += amount
+                        team_reward += self.cfg.delivery_reward * amount
+                    else:
+                        invalid += 1
+                        team_reward -= self.cfg.invalid_penalty
+                else:
+                    invalid += 1
+                    team_reward -= self.cfg.invalid_penalty
+            elif action < 0 or action >= NUM_ACTIONS:
+                raise ValueError(f"invalid action {action}")
+
+        # Distance shaping toward the pre-action target set, shared by the team.
+        if self.cfg.shaping_coef:
+            for i in range(self.num_agents):
+                old_distance = old_distances[i]
+                if old_distance is None:
+                    continue
+                new_distance = self._target_distance(i, target_sets[i])
+                if new_distance is None:
+                    continue
+                team_reward += self.cfg.shaping_coef * (
+                    old_distance - new_distance
+                )
+
+        # Time cost, applied once per agent per environment step.
+        team_reward -= self.cfg.step_penalty * self.num_agents
+
+        self.step_count += 1
+        if self.remaining_demand == 0:
+            team_reward += self.cfg.completion_bonus
+            self.done = True
+        elif self.step_count >= self.cfg.max_steps:
+            self.done = True
+
+        rewards = np.full(self.num_agents, team_reward, dtype=np.float32)
+        dones = np.full(self.num_agents, self.done, dtype=np.float32)
+        info = {
+            "step": self.step_count,
+            "delivered": delivered,
+            "blocked": blocked,
+            "invalid": invalid,
+            "remaining_demand": self.remaining_demand,
+            "initial_demand": self.initial_demand,
+            "success": bool(self.remaining_demand == 0),
+            "agent_positions": self.agent_pos.copy(),
+            "cargo": self.cargo.copy(),
+            "demand": self.demand.copy(),
+        }
+        return self.observations(), self.global_state(), rewards, dones, info
+
+    # ------------------------------------------------------------------- debug
+    def render(self) -> str:
+        """Return an ASCII view of the city (useful for debugging and tests)."""
+        grid = [list(row) for row in self.cfg.map_rows]
+        for j, (r, c) in enumerate(self.shops):
+            grid[r][c] = str(min(self.demand[j], 9))
+        for r, c in self.factories:
+            grid[r][c] = "F"
+        for i, (r, c) in enumerate(self.agent_pos):
+            grid[r][c] = "T" if self.cargo[i] == 0 else "t"
+        return "\n".join("".join(row) for row in grid)
+
+
+def make_env(**kwargs) -> CoopCityEnv:
+    """Convenience factory used by scripts and tests."""
+    return CoopCityEnv(CityConfig(**kwargs))
