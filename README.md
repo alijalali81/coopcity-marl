@@ -1,5 +1,7 @@
 # CoopCity: Cooperative Multi-Agent RL in a Unity City-Logistics Simulation
 
+[![Tests](https://github.com/alijalali81/coopcity-marl/actions/workflows/tests.yml/badge.svg)](https://github.com/alijalali81/coopcity-marl/actions/workflows/tests.yml)
+
 A research sandbox and portfolio project for **cooperative multi-agent
 reinforcement learning (MARL)** in a game-like **city logistics / manufacturing
 supply chain**. Trucks pick up crates at factories and deliver them to shops
