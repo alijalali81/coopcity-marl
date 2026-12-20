@@ -29,9 +29,32 @@ The repository contains two implementations of the same task:
   <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO and IPPO" width="900">
 </p>
 
+## Demo video: Python digital twin
+
+<p align="center">
+  <a href="docs/media/python_twin_demo.mp4"><img src="docs/media/python_twin_demo.gif" alt="Animated demo of the CoopCity Python digital twin: three trucks deliver eight crates to four shops" width="820"></a>
+</p>
+
+A 23-second, 720p / 30 fps animation of one full deterministic episode of the
+Python twin: trained **MAPPO** (seed 0) serves held-out evaluation seed 1000,
+delivering all 8 crates to the 4 shops in 57 steps for a team return of
+`+12.69`. The HUD tracks delivered crates, shared team return, the latest
+pickup/delivery event and per-shop demand badges. FFmpeg-compressed H.264 MP4
+(~0.5 MB), GIF preview (~0.9 MB) and poster frame live in [`docs/media/`](docs/media/).
+
+This is a rendering of the **Python reference twin**, not a capture of the
+Unity scene (which still awaits its first editor verification). Re-render it
+with `python3 scripts/make_python_demo.py` (Matplotlib → FFmpeg); see
+[Quick start: Python twin](#quick-start-python-twin).
+
+<p align="center">
+  <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO and IPPO" width="900">
+</p>
+
 ## Contents
 
 - [Why this project](#why-this-project)
+- [Demo video: Python digital twin](#demo-video-python-digital-twin)
 - [What is in the box](#what-is-in-the-box)
 - [Repository layout](#repository-layout)
 - [Quick start: Python twin](#quick-start-python-twin)
@@ -120,7 +143,8 @@ talking points).
 │   └── train.py                   # training + evaluation CLI
 ├── scripts/
 │   ├── run_benchmarks.py          # evaluate baselines/checkpoints, write results
-│   └── run_all.sh                 # train all runs + rebuild benchmarks
+│   ├── run_all.sh                 # train all runs + rebuild benchmarks
+│   └── make_python_demo.py        # render demo MP4/GIF/poster (Matplotlib+ffmpeg)
 ├── tests/
 │   ├── test_env.py                # environment, rewards, collisions, baselines
 │   ├── test_mappo.py              # GAE, MAPPO/IPPO, checkpoint, training smoke
@@ -131,7 +155,8 @@ talking points).
 ├── docs/
 │   ├── research.md                # related work, idea options, research questions
 │   ├── design.md                  # exact environment/unity/python spec & parity
-│   └── roadmap.md                 # milestones and resume framing
+│   ├── roadmap.md                 # milestones and resume framing
+│   └── media/                     # demo video, GIF preview and poster PNG
 └── unity/
     └── CoopCity/
         ├── Assets/Scripts/        # C# runtime scripts
@@ -173,10 +198,21 @@ python3 -m coopcity.train --algo mappo --updates 1500 --seed 0 \
 
 # Train all benchmark runs and rebuild benchmarks/ (serial, longer).
 bash scripts/run_all.sh
+
+# Render the demo video/GIF/poster into docs/media/ (needs ffmpeg; ~30 s).
+# Uses runs/mappo_seed0/checkpoint.pt when present, else the greedy rule.
+python3 scripts/make_python_demo.py
+
+# Without a trained checkpoint, e.g. the greedy baseline on seed 1004:
+python3 scripts/make_python_demo.py --policy greedy --seed 1004 \
+  --out-dir docs/media_greedy --no-gif
 ```
 
 A single training run writes `checkpoint.pt`, `metrics.json` and
 `learning_curve.png` to `--save-dir`. `--no-plot` skips the plot.
+`make_python_demo.py` writes `python_twin_demo.mp4`, `python_twin_demo.gif`
+(unless `--no-gif`) and `python_twin_demo_poster.png`; `--poster-only` skips
+encoding the video.
 
 ## Quick start: Unity project
 
