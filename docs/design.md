@@ -1,0 +1,267 @@
+# CoopCity design and environment specification
+
+This document is the contract between the Python digital twin (`coopcity/`) and
+the Unity ML-Agents project (`unity/CoopCity/`). Whenever a feature is added,
+change both implementations and the parity tests.
+
+## 1. City layout
+
+The default 12×12 map is a lattice of one-cell roads around 2×2 building
+blocks:
+
+```text
+############
+#..........#
+#.##.##.##.#
+#.##.##.##.#
+#..........#
+#.##.##.##.#
+#.##.##.##.#
+#..........#
+#.##.##.##.#
+#.##.##.##.#
+#..........#
+############
+```
+
+- `#` = building (not walkable), `.` = road (walkable).
+- Coordinates are `(row, col)`; Unity maps them to `(x = col, z = row)`.
+- Factories: `(1,4)`, `(1,7)`, `(4,1)`.
+- Shops: `(10,4)`, `(10,7)`, `(7,10)`, `(4,10)`.
+- Truck starts: `(1,1)`, `(1,10)`, `(10,1)`.
+
+All entities stand on road cells. Factories have unlimited supply. Each shop
+gets a random integer demand in `[1, 3]` at episode reset.
+
+## 2. Episode dynamics
+
+- 3 trucks, capacity 2 crates each, horizon 120 environment steps.
+- One environment step consists of one action per truck.
+- **Move** (north/south/west/east): one cell if the destination is walkable and
+  not occupied by another truck; otherwise the truck stays and receives an
+  invalid/blocked penalty.
+  - Python resolves moves one at a time in a seeded random order. Every truck's
+    current cell starts occupied; an accepted mover vacates its old cell and
+    claims its target, while a blocked mover keeps its cell. Two trucks can
+    therefore never share a cell, and a trailing truck can enter a cell only
+    when the leading truck has already moved out this step.
+  - Unity resolves moves sequentially in agent execution order against the
+    other trucks' current positions, which has the same no-overlap rule but a
+    fixed order. This is a documented runtime difference; the
+    observation/reward semantics are otherwise identical.
+- **Interact** (context-sensitive):
+  - On a factory: load one crate if `cargo < capacity`.
+  - On a shop with demand: deliver `min(cargo, demand)` crates, reducing cargo
+    and shop demand. Reward is `deliveryReward` per delivered crate.
+  - Anywhere else, on a full truck at a factory, or at a shop that cannot take
+    cargo: invalid (`-invalidPenalty`).
+- **Stay**: no movement or interaction.
+- The episode ends when all shop demand is satisfied or after 120 steps.
+  - Satisfying all demand gives a `+2.0` team completion bonus.
+  - At step 120 the episode ends without the completion bonus.
+- Resets sample new shop demand from the environment RNG and return every truck
+  to its start cell with an empty cargo hold.
+
+## 3. Action space
+
+One discrete branch of size 6:
+
+| Index | Name | Effect |
+|---:|---|---|
+| 0 | stay | do nothing |
+| 1 | north | move `row - 1` |
+| 2 | south | move `row + 1` |
+| 3 | west | move `col - 1` |
+| 4 | east | move `col + 1` |
+| 5 | interact | load at factory / deliver at shop |
+
+## 4. Observation vector (35 floats per truck)
+
+All positions and offsets are normalized: rows by `rows - 1 = 11`, columns by
+`cols - 1 = 11`, cargo by `capacity`, demand by `shopDemandMax = 3`.
+
+| Index range | Feature |
+|---|---|
+| 0 | own row / 11 |
+| 1 | own col / 11 |
+| 2 | cargo / capacity |
+| 3 | at factory (1/0) |
+| 4 | at shop (1/0) |
+| 5 | `can_pickup`: at factory and cargo < capacity |
+| 6 | `can_deliver`: at shop with cargo > 0 and demand > 0 |
+| 7–8 | nearest-target offset `(target.row - row)/11`, `(target.col - col)/11` |
+| 9–14 | 3 factories × `(dr, dc)` |
+| 15–26 | 4 shops × `(dr, dc, demand/3)` |
+| 27–32 | 2 teammates × `(dr, dc, cargo/capacity)` |
+| 33 | step / maxSteps |
+| 34 | remainingDemand / max(initialDemand, 1) |
+
+"Nearest target" is the nearest demanding shop if the truck carries cargo,
+otherwise the nearest factory, with ties broken by list order.
+
+The **global state** used only by centralised critics is
+
+```text
+concat(obs_0, obs_1, obs_2, demand / 3, step / maxSteps)
+```
+
+with dimension `3 × 35 + 4 + 1 = 110`.
+
+### Observation layout history (why the extra features exist)
+
+An initial 29-float observation exposed only positions, cargo and entity
+offsets. MAPPO learned to stay still on Simple Spread-style shaping because
+random movement was barely better than idling. Adding four explicit context
+flags and the nearest-target offset, raising the pickup reward to `0.1`, and
+using nearest-target-set distance shaping (`0.03`) made the task learnable with
+the same small MLP. The layout above is the version used for all reported
+results.
+
+## 5. Reward (shared team reward)
+
+Every truck receives the same scalar reward from the team's step:
+
+| Event | Reward |
+|---|---:|
+| Deliver a crate to a demanding shop | `+1.0` per crate |
+| Pick up a crate at a factory | `+0.1` per crate |
+| Each environment step | `−0.005 × numAgents` (`−0.015`) |
+| Invalid interact / blocked move | `−0.02` per event |
+| Distance shaping | `+0.03 × (old nearest-target distance − new distance)` for each agent |
+| All shop demand satisfied | `+2.0` once |
+
+Shaping details:
+
+- The target set is captured **before** the action: all factories if empty,
+  otherwise all shops with positive demand.
+- Distance is Manhattan distance to the nearest cell in that set. Using a set
+  avoids arbitrary jumps when two factories are equidistant.
+- The same set is used after the action, so picking up or delivering does not
+  create a spurious potential jump. Shaping telescopes within a trip and is
+  bounded by `0.03 × initial distance` per agent per trip.
+
+In Unity, rewards are sent through `SimpleMultiAgentGroup.AddGroupReward`, so
+each agent's experience receives the shared team reward. The Python twin
+returns the same value for all agents.
+
+### Collision invariant (fixed during development)
+
+A trace of deterministic MAPPO evaluation once showed two trucks standing on the
+same cell. Cause: all moving trucks were removed from the occupancy set before
+moves were resolved, so a truck could enter another mover's cell before that
+mover was found to be blocked and stayed put. The fix starts with every truck's
+current cell occupied; an accepted mover removes its old cell and claims its
+target, while a blocked mover simply leaves its cell occupied. Two unit tests in
+`tests/test_env.py` pin this down: a blocked mover's cell cannot be entered, and
+a following move never produces shared cells. All reported benchmark results
+were produced after this fix.
+
+## 6. Python digital twin (`coopcity/`)
+
+| File | Role |
+|---|---|
+| `env.py` | `CityConfig`, `CoopCityEnv`, map parsing, dynamics, rewards, ASCII render |
+| `baselines.py` | random policy and nearest-target greedy heuristic |
+| `mappo.py` | compact PyTorch MAPPO/IPPO: categorical actors, critic(s), categorical PPO, GAE |
+| `train.py` | training loop, deterministic evaluation, checkpointing, plots |
+
+API:
+
+```python
+from coopcity import CoopCityEnv, CityConfig
+
+env = CoopCityEnv(CityConfig(seed=0))
+obs, state = env.reset(seed=0)          # obs: (3, 35), state: (110,)
+obs, state, rewards, dones, info = env.step(actions)
+```
+
+`info` contains `step`, `delivered`, `blocked`, `invalid`, `remaining_demand`,
+`initial_demand`, `success`, `agent_positions`, `cargo` and `demand`.
+
+### MAPPO / IPPO trainer
+
+- Categorical actor MLP: `35 → 128 → 128 → 6` with tanh activations and
+  orthogonal initialization.
+- MAPPO: one centralised critic `110 → 128 → 128 → 1` (V(s)) shared by all
+  agents; per-agent actors by default (`--share-actor` uses one actor).
+- IPPO: one local critic per agent on its 35-float observation, no global state
+  or agent ID; per-agent actors.
+- GAE with `gamma=0.99`, `lambda=0.95`, PPO clip `0.2`, `vf_coef=0.5`,
+  `ent_coef=0.01`, 4 epochs, minibatch 256, rollout 256 steps, `lr=3e-4`,
+  gradient norm clip `0.5`.
+- Evaluation uses argmax actions (deterministic) on held-out reset seeds.
+
+## 7. Unity project (`unity/CoopCity/`)
+
+### Components
+
+| File | Role |
+|---|---|
+| `Assets/Scripts/CityConfig.cs` | Serialized hyperparameters, map, entity coordinates, observation size |
+| `Assets/Scripts/CityGrid.cs` | Map parsing, walkability, entity lookup, grid ↔ world conversion |
+| `Assets/Scripts/CityEnvController.cs` | City state, demand sampling, `SimpleMultiAgentGroup`, shared rewards, episode end |
+| `Assets/Scripts/DeliveryAgent.cs` | ML-Agents `Agent`: 35-float observations, 6 discrete actions, reward, heuristic, visuals |
+| `Assets/Scripts/CoopCityHUD.cs` | IMGUI overlay for manual play |
+| `Assets/Editor/CoopCitySceneBuilder.cs` | `CoopCity > Build Demo Scene` and standalone build menu |
+
+### Lifecycle
+
+1. `CityEnvController.Awake` (or its first lazy `EnsureInitialized` call from an
+   agent) parses the map (`CityGrid`), creates the `SimpleMultiAgentGroup`,
+   seeds a `System.Random` from `config.seed`, and samples the first demand
+   vector.
+2. Each `DeliveryAgent.Initialize` registers with the controller and group and
+   sets `MaxStep = 0` (episode length is controller-managed).
+3. `OnEpisodeBegin` places the truck at `Starts[AgentIndex]`, empties cargo and
+   updates the cargo visual.
+4. Every decision period, ML-Agents calls `CollectObservations` then
+   `OnActionReceived` on all trucks. The controller counts actions; after all
+   trucks have acted it advances `StepCount` and, if needed, awards the
+   completion bonus, samples new demand and calls `Group.EndGroupEpisode()`.
+5. `SimpleMultiAgentGroup` distributes all accumulated group reward to each
+   agent's trajectory for PPO training.
+
+### Scene construction
+
+The repository intentionally contains no binary scene or prefab assets. Run
+`CoopCity > Build Demo Scene` once in the Unity editor. The editor script
+creates primitives for roads, buildings, factory pads/chimneys, shop pads/signs,
+trucks with cargo cubes, camera, light and HUD, wires `BehaviorParameters` and
+`DecisionRequester`, saves `Assets/Scenes/CoopCity.unity`, and writes generated
+materials to `Assets/Materials/`.
+
+To speed up training, raise `Time.timeScale` (e.g., 5–10) or reduce
+`CityConfig.moveDuration` in the editor; the decision semantics are one action
+per decision, so visual interpolation does not affect reward timing.
+
+### ML-Agents configuration
+
+`config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO
+(`batch_size=1024`, `buffer_size=10240`, `lr=3e-4`, `gamma=0.99`,
+`hidden_units=128`, `num_layers=2`, `time_horizon=64`, `max_steps=2e6`).
+Because the group reward is used, all trucks share one behavior and one team
+objective. The matching Python trainer is `mlagents==1.1.0` (with
+`mlagents-envs==1.1.0`), which needs Python 3.10 and ships the `mlagents-learn`
+entry point.
+
+## 8. Parity checklist and known differences
+
+| Aspect | Python twin | Unity project | Status |
+|---|---|---|---|
+| Map, entity cells, starts | yes | yes (same constants) | identical |
+| Observation order/features | 35 floats | 35 floats | identical by construction |
+| Action indices | 0–5 | 0–5 | identical |
+| Reward terms and coefficients | yes | yes | identical |
+| Episode horizon / completion bonus | yes | yes | identical |
+| Demand sampling | `numpy.default_rng(seed)` | `System.Random(seed*1009+17)` | same distribution, different RNG stream |
+| Move conflict resolution | sequential in seeded random order; no overlap | sequential in agent execution order; no overlap | **intentional runtime difference** |
+| Manual play | greedy baseline | `DeliveryAgent.Heuristic` | same greedy rule |
+
+The project targets Unity 2023.2 (`ProjectVersion.txt` names `2023.2.13f1`,
+matching ML-Agents 3.0.0, whose package requires Unity 2023.2 or newer).
+The Python twin is covered by unit tests (`tests/`) and generates the committed
+benchmark results. The Unity scripts were authored against ML-Agents 3.0.0 but
+could not be compiled in the authoring environment because Unity is not
+installed there. First-open verification steps are listed in the repository
+README; compiling the project and running a short ML-Agents training smoke test
+is the first Unity milestone.

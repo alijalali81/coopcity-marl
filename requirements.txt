@@ -1,0 +1,6 @@
+# Python digital twin dependencies. The Unity project uses its own packages
+# (see unity/CoopCity/Packages/manifest.json) and is not required for the
+# Python tests or benchmarks.
+numpy>=1.24
+torch>=2.0
+matplotlib>=3.7
