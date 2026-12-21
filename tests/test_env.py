@@ -21,6 +21,7 @@ from coopcity import (  # noqa: E402
     greedy_action,
     make_env,
     random_action,
+    reservation_greedy_action,
 )
 
 
@@ -247,6 +248,42 @@ class TestBaselines(unittest.TestCase):
 
     def test_action_table(self) -> None:
         self.assertEqual(len(ACTION_NAMES), 6)
+
+    def test_reservation_greedy_is_deterministic(self) -> None:
+        traces = []
+        for _ in range(2):
+            env = make_env(seed=0)
+            obs, state = env.reset(seed=1000)
+            trace = []
+            for _ in range(30):
+                actions = reservation_greedy_action(env)
+                self.assertEqual(actions.shape, (3,))
+                self.assertEqual(actions.dtype, np.int64)
+                trace.append(tuple(int(a) for a in actions))
+                obs, state, rewards, dones, info = env.step(actions)
+                if dones[0]:
+                    break
+            traces.append(trace)
+        self.assertEqual(traces[0], traces[1])
+
+    def test_reservation_greedy_resolves_blocked_layouts(self) -> None:
+        # These reset seeds deadlock or stall the plain greedy heuristic:
+        # head-on corridors and several trucks targeting the same last crate.
+        env = make_env(seed=0)
+        for seed in (1000, 1001, 1002, 1003, 1017):
+            env.reset(seed=seed)
+            blocked = 0
+            delivered = 0
+            while True:
+                actions = reservation_greedy_action(env)
+                obs, state, rewards, dones, info = env.step(actions)
+                blocked += info["blocked"]
+                delivered += info["delivered"]
+                if dones[0]:
+                    break
+            self.assertTrue(info["success"], msg=f"seed {seed} did not finish")
+            self.assertEqual(delivered, info["initial_demand"])
+            self.assertEqual(blocked, 0, msg=f"seed {seed} had blocked moves")
 
 
 if __name__ == "__main__":

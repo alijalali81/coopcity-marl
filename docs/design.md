@@ -161,7 +161,7 @@ were produced after this fix.
 | File | Role |
 |---|---|
 | `env.py` | `CityConfig`, `CoopCityEnv`, map parsing, dynamics, rewards, ASCII render |
-| `baselines.py` | random policy and nearest-target greedy heuristic |
+| `baselines.py` | random policy, nearest-target greedy heuristic, and centralised reservation-greedy planner |
 | `mappo.py` | compact PyTorch MAPPO/IPPO: categorical actors, critic(s), categorical PPO, GAE |
 | `train.py` | training loop, deterministic evaluation, checkpointing, plots |
 
@@ -255,7 +255,8 @@ entry point.
 | Episode horizon / completion bonus | yes | yes | identical |
 | Demand sampling | `numpy.default_rng(seed)` | `System.Random(seed*1009+17)` | same distribution, different RNG stream |
 | Move conflict resolution | sequential in seeded random order; no overlap | sequential in agent execution order; no overlap | **intentional runtime difference** |
-| Manual play | greedy baseline | `DeliveryAgent.Heuristic` | same greedy rule |
+| Manual play | simple greedy (`greedy_action`) | `DeliveryAgent.Heuristic` | same greedy rule |
+| Reservation greedy | yes (Python-only centralised baseline) | no | not part of the Unity manual-play heuristic |
 
 The project targets Unity 2023.2 (`ProjectVersion.txt` names `2023.2.13f1`,
 matching ML-Agents 3.0.0, whose package requires Unity 2023.2 or newer).

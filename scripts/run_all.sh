@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SEEDS=(0 1 2)
+SEEDS=(0 1 2 3 4)
 if [[ -n "${SEEDS_OVERRIDE:-}" ]]; then
   read -r -a SEEDS <<< "${SEEDS_OVERRIDE}"
 fi

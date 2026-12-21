@@ -2,8 +2,9 @@
 
 ## Status
 
-- **M0 — Python digital twin (done).** Environment, baselines, MAPPO/IPPO,
-  tests, multi-seed benchmark and plots.
+- **M0 — Python digital twin (done).** Environment, baselines (random, greedy
+  and reservation greedy), MAPPO/IPPO, 26 tests, 5-seed benchmark with 95%
+  confidence intervals and plots.
 - **M1 — Unity scene and manual play (implemented, needs first Unity open).**
   Procedural scene builder, ML-Agents agents, group rewards, HUD, YAML config.
 - **M2 — Unity ML-Agents training smoke test.** Run `mlagents-learn` for
@@ -28,9 +29,12 @@
 
 ## Immediate next experiments
 
-1. **Seeds and budget for MAPPO/IPPO.** Current protocol: 3 seeds × 1,500
-   updates (384k environment steps). Extend to 5 seeds and report confidence
-   intervals, not only mean ± std.
+1. **Seeds and budget for MAPPO/IPPO (done, extend if scaling).** Current
+   protocol: 5 seeds × 1,500 updates (384k environment steps) with two-sided
+   95% t-intervals in `benchmarks/RESULTS.md`. MAPPO's return interval sits
+   above greedy's and below reservation greedy's, but overlaps IPPO's because
+   of one weak IPPO seed. Extending to 10+ seeds and plotting per-seed
+   distributions is the natural next step when new maps or budgets are added.
 2. **Ablate shaping.** Compare shaping coefficients `0.0`, `0.01`, `0.03`, and
    `0.05` with and without the context flags. The qualitative finding so far is
    that too-weak shaping makes "stay" a local optimum for PPO.
@@ -39,10 +43,13 @@
 4. **Coordination metric.** Besides total return and success, measure
    redundant trips (two trucks visiting the same empty shop), blocked moves per
    episode, and delivery imbalance across trucks.
-5. **Greedy baseline improvement.** The current greedy rule targets the nearest
-   factory/shop without reservation, so trucks occasionally block each other.
-   Add a simple reservation heuristic and report it as a stronger classical
-   baseline.
+5. **Greedy baseline improvement (done).** `reservation_greedy_action` adds
+   shop-demand/factory reservations, priority move planning and corridor
+   yielding to the simple greedy rule. It reaches 100% delivery and success
+   with zero blocked moves across the 50 evaluation seeds (return 14.03, 57.7
+   steps), beating MAPPO on completion while MAPPO remains faster. Next:
+   ablate each mechanism (reservations vs yielding) and test on larger maps
+   where centralised planning becomes harder.
 
 ## Resume / interview framing
 
@@ -65,10 +72,11 @@ Talking points:
   clipping, advantage normalisation; IPPO baseline; deterministic evaluation on
   held-out seeds; diagnosed the "policy collapses to staying" local optimum and
   fixed it with context features, pickup reward and target-set shaping.
-- **Rigor:** 24 unit tests (including static Unity↔Python spec parity checks),
-  fixed seeds, separated training/evaluation seeds,
-  baselines (random + greedy heuristic), limitations and reproduction commands
-  documented in the repo.
+- **Rigor:** 26 unit tests (including static Unity↔Python spec parity checks),
+  fixed seeds, separated training/evaluation seeds, 5-seed benchmarks with
+  95% confidence intervals, baselines (random, greedy and centralised
+  reservation greedy), limitations and reproduction commands documented in the
+  repo.
 - **Communication:** README explains setup, environment math, commands,
   results and failure modes; `docs/research.md` situates the project in the
   MARL/Unity landscape.
@@ -77,5 +85,7 @@ Possible interview question to prepare for: *"Why does MAPPO beat IPPO here?"*
 Answer with the partially observable, shared-reward nature of the task: the
 centralised critic sees the global demand/positions and can assign credit for a
 delivery that followed several pickups and teammate actions, while each IPPO
-critic only sees its own local view. Also note the caveat: with only 3 seeds and
-a small map, this is a sanity-check benchmark, not a broad empirical claim.
+critic only sees its own local view. Also note the caveat: with 5 seeds and a
+small map, the 95% return intervals still overlap and one weak IPPO seed drives
+most of the gap, so this is a provisional benchmark rather than a broad
+empirical claim.

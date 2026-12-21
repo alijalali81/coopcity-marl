@@ -3,7 +3,7 @@
 
 Example (from the repository root)::
 
-    python3 scripts/run_benchmarks.py --seeds 0 1 2 --eval-episodes 50
+    python3 scripts/run_benchmarks.py --seeds 0 1 2 3 4 --eval-episodes 50
 
 Expects checkpoints at ``runs/<algo>_seed<seed>/checkpoint.pt`` as written by
 ``python3 -m coopcity.train ... --save-dir runs/<algo>_seed<seed>``.
@@ -22,9 +22,68 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from coopcity import CityConfig, CoopCityEnv, greedy_action, random_action  # noqa: E402
+from coopcity import (  # noqa: E402
+    CityConfig,
+    CoopCityEnv,
+    greedy_action,
+    random_action,
+    reservation_greedy_action,
+)
 from coopcity.mappo import MAPPO  # noqa: E402
 from coopcity.train import evaluate_agent, evaluate_policy  # noqa: E402
+
+# Two-sided 95% Student-t critical values (df -> t), with interpolation
+# between the tabulated knots and the normal limit beyond 120. Keeping the
+# small table avoids adding SciPy to the dependency list.
+_T95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
+    7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179,
+    13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101,
+    19: 2.093, 20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064,
+    25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+    40: 2.021, 50: 2.009, 60: 2.000, 80: 1.990, 100: 1.984, 120: 1.980,
+    float("inf"): 1.960,
+}
+
+
+def _t_critical_95(df: int) -> float:
+    if df < 1:
+        return float("nan")
+    if df in _T95:
+        return _T95[df]
+    knots = sorted(_T95)
+    lower = max(k for k in knots if k <= df)
+    upper = min(k for k in knots if k >= df)
+    if lower == upper:
+        return _T95[lower]
+    span = upper - lower
+    return _T95[lower] + (_T95[upper] - _T95[lower]) * (df - lower) / span
+
+
+def _ci95_from_values(values: list[float]) -> float:
+    """Half-width of the t-based 95% CI for the mean of raw samples."""
+    arr = np.asarray(values, dtype=np.float64)
+    n = arr.size
+    if n < 2:
+        return 0.0
+    return float(_t_critical_95(n - 1) * arr.std(ddof=1) / np.sqrt(n))
+
+
+def _ci95_from_population_std(std: float, n: int) -> float:
+    """95% CI half-width given a ddof=0 std and sample count."""
+    if n < 2:
+        return 0.0
+    sample_std = std * np.sqrt(n / (n - 1))
+    return float(_t_critical_95(n - 1) * sample_std / np.sqrt(n))
+
+
+def _add_episode_ci(stats: dict, episodes: int) -> dict:
+    out = dict(stats)
+    for key in ("return", "delivered_fraction", "success", "steps"):
+        out[f"{key}_ci95"] = _ci95_from_population_std(
+            stats[f"{key}_std"], episodes
+        )
+    return out
 
 
 def _stats_over_seeds(values: list[float]) -> tuple[float, float]:
@@ -39,7 +98,14 @@ def evaluate_baselines(eval_episodes: int, seed_base: int) -> dict:
         lambda e: random_action(e, rng), env, eval_episodes, seed_base
     )
     greedy_stats = evaluate_policy(greedy_action, env, eval_episodes, seed_base)
-    return {"random": random_stats, "greedy": greedy_stats}
+    reservation_stats = evaluate_policy(
+        reservation_greedy_action, env, eval_episodes, seed_base
+    )
+    return {
+        "random": _add_episode_ci(random_stats, eval_episodes),
+        "greedy": _add_episode_ci(greedy_stats, eval_episodes),
+        "reservation_greedy": _add_episode_ci(reservation_stats, eval_episodes),
+    }
 
 
 def evaluate_runs(
@@ -57,7 +123,9 @@ def evaluate_runs(
                     f"Missing {checkpoint}; train it with coopcity.train first"
                 )
             agent = MAPPO.from_checkpoint(checkpoint, device="cpu")
-            stats = evaluate_agent(agent, env, eval_episodes, seed_base)
+            stats = _add_episode_ci(
+                evaluate_agent(agent, env, eval_episodes, seed_base), eval_episodes
+            )
             metrics_path = run_path / "metrics.json"
             train_metrics = (
                 json.loads(metrics_path.read_text()) if metrics_path.exists() else {}
@@ -82,9 +150,11 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, float]:
         "success_mean",
         "steps_mean",
     ):
-        mean, std = _stats_over_seeds([r["eval"][key] for r in runs])
+        values = [r["eval"][key] for r in runs]
+        mean, std = _stats_over_seeds(values)
         agg[f"{key}_mean"] = mean
         agg[f"{key}_std"] = std
+        agg[f"{key}_ci95"] = _ci95_from_values(values)
     return agg
 
 
@@ -98,6 +168,21 @@ def _plot(results: dict, out_dir: Path) -> None:
         return
 
     plt.rcParams.update({"figure.dpi": 130, "axes.grid": True, "grid.alpha": 0.3})
+
+    colors = {
+        "random": "tab:red",
+        "greedy": "tab:green",
+        "reservation_greedy": "#0d9488",
+        "mappo": "tab:blue",
+        "ippo": "tab:purple",
+    }
+    short_names = {
+        "random": "random",
+        "greedy": "greedy",
+        "reservation_greedy": "res. greedy",
+        "mappo": "MAPPO",
+        "ippo": "IPPO",
+    }
 
     # Learning curves: rolling training return per algorithm (mean across seeds).
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.4))
@@ -116,18 +201,34 @@ def _plot(results: dict, out_dir: Path) -> None:
             [np.convolve(row, kernel, mode="valid") for row in stacked]
         )
         x = np.arange(window, length + 1)
-        ax.plot(x, rolling.mean(axis=0), label=f"{algo.upper()} (mean over seeds)")
+        ax.plot(
+            x,
+            rolling.mean(axis=0),
+            color=colors.get(algo),
+            label=f"{algo.upper()} (mean ± 1 std over seeds)",
+        )
         if len(curves) > 1:
             ax.fill_between(
                 x,
                 rolling.mean(axis=0) - rolling.std(axis=0),
                 rolling.mean(axis=0) + rolling.std(axis=0),
+                color=colors.get(algo),
                 alpha=0.15,
             )
-    greedy = results["baselines"]["greedy"]["return_mean"]
-    random = results["baselines"]["random"]["return_mean"]
-    ax.axhline(greedy, color="tab:green", linestyle="--", linewidth=1, label="greedy heuristic")
-    ax.axhline(random, color="tab:red", linestyle=":", linewidth=1, label="random policy")
+    baseline_style = {
+        "greedy": ("--", "greedy heuristic"),
+        "reservation_greedy": ("-.", "reservation greedy"),
+        "random": (":", "random policy"),
+    }
+    for key, (linestyle, label) in baseline_style.items():
+        if key in results["baselines"]:
+            ax.axhline(
+                results["baselines"][key]["return_mean"],
+                color=colors[key],
+                linestyle=linestyle,
+                linewidth=1,
+                label=label,
+            )
     ax.set_xlabel("training episode")
     ax.set_ylabel("team return (20-episode rolling mean)")
     ax.set_title("CoopCity Python twin: training curves")
@@ -146,11 +247,25 @@ def _plot(results: dict, out_dir: Path) -> None:
         delivered = np.array(
             [[h["delivered_fraction_mean"] for h in hist[:min_len]] for hist in histories]
         )
-        ax.plot(xs, y.mean(axis=0), marker="o", markersize=3, label=f"{algo.upper()} eval return")
-        ax.fill_between(xs, y.mean(axis=0) - y.std(axis=0), y.mean(axis=0) + y.std(axis=0), alpha=0.12)
+        ax.plot(
+            xs,
+            y.mean(axis=0),
+            color=colors.get(algo),
+            marker="o",
+            markersize=3,
+            label=f"{algo.upper()} eval return",
+        )
+        ax.fill_between(
+            xs,
+            y.mean(axis=0) - y.std(axis=0),
+            y.mean(axis=0) + y.std(axis=0),
+            color=colors.get(algo),
+            alpha=0.12,
+        )
         ax.plot(
             xs,
             delivered.mean(axis=0) * 10.0,
+            color=colors.get(algo),
             linestyle="--",
             marker="s",
             markersize=2,
@@ -163,33 +278,41 @@ def _plot(results: dict, out_dir: Path) -> None:
     fig.savefig(out_dir / "python_learning_curves.png")
     plt.close(fig)
 
-    # Summary bar chart.
-    labels = ["random", "greedy"] + list(results["algorithms"].keys())
-    returns = [
-        results["baselines"]["random"]["return_mean"],
-        results["baselines"]["greedy"]["return_mean"],
-    ] + [
-        results["algorithms"][a]["aggregate"]["return_mean_mean"]
-        for a in results["algorithms"]
-    ]
-    delivered = [
-        results["baselines"]["random"]["delivered_fraction_mean"],
-        results["baselines"]["greedy"]["delivered_fraction_mean"],
-    ] + [
-        results["algorithms"][a]["aggregate"]["delivered_fraction_mean_mean"]
-        for a in results["algorithms"]
-    ]
+    # Summary bar chart with 95% confidence interval error bars.
+    labels = [k for k in ("random", "greedy", "reservation_greedy") if k in results["baselines"]]
+    labels += list(results["algorithms"].keys())
+    returns, returns_ci, delivered, delivered_ci = [], [], [], []
+    for key in labels:
+        if key in results["baselines"]:
+            stats = results["baselines"][key]
+            returns.append(stats["return_mean"])
+            returns_ci.append(stats.get("return_ci95", 0.0))
+            delivered.append(stats["delivered_fraction_mean"])
+            delivered_ci.append(stats.get("delivered_fraction_ci95", 0.0))
+        else:
+            agg = results["algorithms"][key]["aggregate"]
+            returns.append(agg["return_mean_mean"])
+            returns_ci.append(agg.get("return_mean_ci95", 0.0))
+            delivered.append(agg["delivered_fraction_mean_mean"])
+            delivered_ci.append(agg.get("delivered_fraction_mean_ci95", 0.0))
     x = np.arange(len(labels))
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-    axes[0].bar(x, returns, color=["tab:red", "tab:green", "tab:blue", "tab:purple"][: len(labels)])
-    axes[0].set_xticks(x, [l.upper() for l in labels])
+    bar_colors = [colors.get(k, "tab:gray") for k in labels]
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.2))
+    axes[0].bar(
+        x, returns, yerr=returns_ci, capsize=4, color=bar_colors,
+        error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
+    )
+    axes[0].set_xticks(x, [short_names.get(k, k.upper()) for k in labels])
     axes[0].set_ylabel("deterministic evaluation return")
-    axes[0].set_title("Team return")
-    axes[1].bar(x, delivered, color=["tab:red", "tab:green", "tab:blue", "tab:purple"][: len(labels)])
-    axes[1].set_xticks(x, [l.upper() for l in labels])
-    axes[1].set_ylim(0, 1)
+    axes[0].set_title("Team return (95% CI)")
+    axes[1].bar(
+        x, delivered, yerr=delivered_ci, capsize=4, color=bar_colors,
+        error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
+    )
+    axes[1].set_xticks(x, [short_names.get(k, k.upper()) for k in labels])
+    axes[1].set_ylim(0, 1.08)
     axes[1].set_ylabel("fraction of demand delivered")
-    axes[1].set_title("Delivery completion")
+    axes[1].set_title("Delivery completion (95% CI)")
     fig.tight_layout()
     fig.savefig(out_dir / "python_eval_summary.png")
     plt.close(fig)
@@ -213,7 +336,8 @@ def _write_markdown(results: dict, path: Path) -> None:
         "## Baselines and learned policies",
         "",
         "Values are mean ± std. For learned policies, std is over training seeds; for the",
-        "random and greedy baselines, std is over evaluation episodes.",
+        "random, greedy and reservation-greedy baselines, std is over evaluation episodes.",
+        "See the 95% confidence intervals below the table.",
         "",
         "| Policy | Eval return | Demand delivered | Success rate | Mean steps |",
         "|---|---:|---:|---:|---:|",
@@ -229,6 +353,13 @@ def _write_markdown(results: dict, path: Path) -> None:
 
     lines.append(row("Random policy", results["baselines"]["random"]))
     lines.append(row("Greedy heuristic (not learned)", results["baselines"]["greedy"]))
+    if "reservation_greedy" in results["baselines"]:
+        lines.append(
+            row(
+                "Reservation greedy (not learned, centralised)",
+                results["baselines"]["reservation_greedy"],
+            )
+        )
     for algo, data in results["algorithms"].items():
         agg = data["aggregate"]
         stats = {
@@ -242,6 +373,63 @@ def _write_markdown(results: dict, path: Path) -> None:
             "steps_std": agg["steps_mean_std"],
         }
         lines.append(row(f"{algo.upper()} (learned)", stats))
+
+    # 95% confidence intervals table.
+    n_seeds = len(results["protocol"]["seeds"])
+    n_episodes = results["protocol"]["eval_episodes"]
+
+    def ci_row(name: str, mean_ret, ci_ret, mean_del, ci_del, mean_suc, ci_suc) -> str:
+        del_lo = max(0.0, mean_del - ci_del)
+        del_hi = min(1.0, mean_del + ci_del)
+        suc_lo = max(0.0, mean_suc - ci_suc)
+        suc_hi = min(1.0, mean_suc + ci_suc)
+        return (
+            f"| {name} "
+            f"| [{mean_ret - ci_ret:.2f}, {mean_ret + ci_ret:.2f}] "
+            f"| [{del_lo:.1%}, {del_hi:.1%}] "
+            f"| [{suc_lo:.1%}, {suc_hi:.1%}] |"
+        )
+
+    lines += [
+        "",
+        "## 95% confidence intervals",
+        "",
+        "Two-sided 95% Student-t intervals for the mean. Intervals are computed across the",
+        f"{n_seeds} training seeds for learned policies and across the {n_episodes} held-out",
+        "evaluation episodes for baselines (episode-level std is converted to the unbiased",
+        "sample std for the interval). Percentage intervals are truncated to [0%, 100%];",
+        "full untruncated half-widths are in `python_results.json`.",
+        "",
+        "| Policy | Eval return 95% CI | Demand delivered 95% CI | Success rate 95% CI |",
+        "|---|---:|---:|---:|",
+    ]
+    for key in ("random", "greedy", "reservation_greedy"):
+        if key not in results["baselines"]:
+            continue
+        stats = results["baselines"][key]
+        name = {
+            "random": "Random policy",
+            "greedy": "Greedy heuristic",
+            "reservation_greedy": "Reservation greedy",
+        }[key]
+        lines.append(
+            ci_row(
+                name,
+                stats["return_mean"], stats.get("return_ci95", 0.0),
+                stats["delivered_fraction_mean"], stats.get("delivered_fraction_ci95", 0.0),
+                stats["success_mean"], stats.get("success_ci95", 0.0),
+            )
+        )
+    for algo, data in results["algorithms"].items():
+        agg = data["aggregate"]
+        lines.append(
+            ci_row(
+                f"{algo.upper()} (learned)",
+                agg["return_mean_mean"], agg.get("return_mean_ci95", 0.0),
+                agg["delivered_fraction_mean_mean"], agg.get("delivered_fraction_mean_ci95", 0.0),
+                agg["success_mean_mean"], agg.get("success_mean_ci95", 0.0),
+            )
+        )
 
     lines += [
         "",
@@ -277,7 +465,7 @@ def _write_markdown(results: dict, path: Path) -> None:
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--algos", nargs="+", default=["mappo", "ippo"], choices=["mappo", "ippo"])
-    p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
+    p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     p.add_argument("--eval-episodes", type=int, default=50)
     p.add_argument("--eval-seed-base", type=int, default=1000)
     p.add_argument("--run-dir", default="runs")
@@ -312,6 +500,8 @@ def main(argv: list[str] | None = None) -> None:
         "hidden": 128,
         "device": "cpu",
         "algorithms": args.algos,
+        "confidence": 0.95,
+        "ci_method": "two-sided Student-t",
     }
     results = {
         "protocol": protocol,
@@ -325,7 +515,7 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_plots:
         _plot(results, out_dir)
     print(json.dumps({k: v["aggregate"] for k, v in algorithms.items()}, indent=2))
-    print("Baselines:", json.dumps({k: {m: v[m] for m in ("return_mean", "delivered_fraction_mean", "success_mean")} for k, v in baselines.items()}, indent=2))
+    print("Baselines:", json.dumps({k: {m: v[m] for m in ("return_mean", "delivered_fraction_mean", "success_mean") if m in v} for k, v in baselines.items()}, indent=2))
     print(f"Wrote results to {out_dir}")
 
 

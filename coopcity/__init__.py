@@ -11,7 +11,7 @@ from .env import (
     CoopCityEnv,
     make_env,
 )
-from .baselines import greedy_action, random_action
+from .baselines import greedy_action, random_action, reservation_greedy_action
 
 __all__ = [
     "ACTION_NAMES",
@@ -25,4 +25,5 @@ __all__ = [
     "make_env",
     "greedy_action",
     "random_action",
+    "reservation_greedy_action",
 ]

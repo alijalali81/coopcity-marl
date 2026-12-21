@@ -1,6 +1,11 @@
 # CoopCity: Cooperative Multi-Agent RL in a Unity City-Logistics Simulation
 
 [![Tests](https://github.com/alijalali81/coopcity-marl/actions/workflows/tests.yml/badge.svg)](https://github.com/alijalali81/coopcity-marl/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/Python-3.12-3776ab?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c?logo=pytorch&logoColor=white)
+![Unity](https://img.shields.io/badge/Unity-2023.2-111111?logo=unity&logoColor=white)
+![ML-Agents](https://img.shields.io/badge/ML--Agents-3.0.0-4b5563)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A research sandbox and portfolio project for **cooperative multi-agent
 reinforcement learning (MARL)** in a game-like **city logistics / manufacturing
@@ -84,8 +89,9 @@ gap:
 - **Genuine cooperation:** shared team reward, capacity constraints, multiple
   demand sites, contention for one-cell roads, and stochastic shop demand.
 - **Research discipline:** an explicit observation/action/reward contract,
-  deterministic seeding, a fast reference twin, baselines (random and greedy),
-  held-out deterministic evaluation, committed multi-seed results and tests.
+  deterministic seeding, a fast reference twin, baselines (random, greedy and a
+  centralised reservation heuristic), held-out deterministic evaluation,
+  committed multi-seed results with 95% confidence intervals and tests.
 - **Extensible design:** discrete actions make QMIX/value factorisation a
   natural next step; heterogeneous factories/trucks, warehouses, continuous
   steering and visual sensors are on the roadmap.
@@ -116,14 +122,15 @@ talking points).
 
 - `CoopCityEnv`: pure-NumPy batched environment with seeded resets, ASCII
   renderer and exact parity with the Unity specification.
-- `baselines.py`: random policy and nearest-target greedy heuristic.
+- `baselines.py`: random policy, nearest-target greedy heuristic, and a
+  centralised reservation-aware greedy planner.
 - `mappo.py`: compact PyTorch MAPPO/IPPO with categorical actors, centralised
   or local critics, GAE, PPO clipping, entropy bonus, checkpointing.
 - `train.py`: training loop with deterministic held-out evaluation, logging,
   checkpoints and learning-curve plots.
 - `scripts/run_benchmarks.py`: evaluates baselines and trained checkpoints,
   writes JSON/markdown/plots.
-- `tests/`: 24 unit tests (environment, MAPPO/IPPO, Python↔Unity spec parity).
+- `tests/`: 26 unit tests (environment, MAPPO/IPPO, Python↔Unity spec parity).
 
 **Committed research artifacts**
 
@@ -140,7 +147,7 @@ talking points).
 ├── coopcity/                      # Python digital twin
 │   ├── __init__.py
 │   ├── env.py                     # CoopCityEnv, CityConfig, map, rewards
-│   ├── baselines.py               # random + greedy policies
+│   ├── baselines.py               # random, greedy and reservation-greedy policies
 │   ├── mappo.py                   # MAPPO/IPPO implementation
 │   └── train.py                   # training + evaluation CLI
 ├── scripts/
@@ -180,17 +187,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (24 tests, ~1.5 s on CPU).
+# Run the test suite (26 tests, ~1.5 s on CPU).
 python3 -m unittest discover -s tests -v
 
-# Evaluate the random and greedy baselines.
+# Evaluate the random, greedy and reservation-greedy baselines.
 python3 - <<'PY'
-from coopcity import make_env, greedy_action, random_action
+from coopcity import (
+    make_env, greedy_action, random_action, reservation_greedy_action,
+)
 from coopcity.train import evaluate_policy
 import numpy as np
 env = make_env(seed=0)
 rng = np.random.default_rng(0)
 print("greedy", evaluate_policy(greedy_action, env, 20, 1000))
+print("reservation", evaluate_policy(reservation_greedy_action, env, 20, 1000))
 print("random", evaluate_policy(lambda e: random_action(e, rng), env, 20, 1000))
 PY
 
@@ -347,8 +357,23 @@ spurious jump. Full specification and rationale:
 - **Greedy heuristic:** if empty, head to the nearest factory; if carrying,
   head to the nearest demanding shop; interact when on target; move one
   Manhattan step at a time and try the other axis if blocked. It has no
-  reservation system and no global assignment, yet is a strong baseline on this
-  small map.
+  reservation system and no global assignment, so trucks can deadlock head-on.
+  This is the same rule as `DeliveryAgent.Heuristic` for manual play in Unity.
+- **Reservation greedy (centralised, not learned):** a stronger hand-coded
+  planner that
+  1. reserves shop demand for loaded trucks closest-first (trucks already on a
+     demanding shop claim it first) and reserves distinct factories for empty
+     trucks;
+  2. plans moves in priority order (loaded first, then closer to target, then
+     lower index), never entering a cell occupied at the start of the step or
+     claimed by a higher-priority mover; and
+  3. makes a lower-priority truck that blocks a higher-priority route step
+     aside to a free neighbour, cascading the obligation down a blocked
+     corridor.
+
+  It sees global state and is Python-twin-only. It delivers 100% of demand with
+  0 blocked moves across all 50 evaluation seeds (see results below), making it
+  a demanding classical baseline for learned decentralised policies.
 
 ### MAPPO (Multi-Agent PPO)
 
@@ -395,14 +420,17 @@ All reported numbers evaluate the **final checkpoint deterministically**
 digital twin.
 
 - Algorithms: MAPPO (per-agent actors, centralised critic) and IPPO.
-- Seeds: `0, 1, 2`; 1,500 PPO updates × 256 rollout steps = **384,000
+- Seeds: `0, 1, 2, 3, 4`; 1,500 PPO updates × 256 rollout steps = **384,000
   environment steps per seed** (each environment step includes 3 agent
   actions). Hidden size 128, CPU.
 - Monitoring during training used `--eval-every 100 --eval-episodes 20`; final
   benchmark re-evaluation uses 50 episodes.
-- Baselines: random and greedy evaluated on the same 50 reset seeds.
-- Std for learned policies is across the 3 training seeds; std for baselines is
-  across the 50 evaluation episodes.
+- Baselines: random, greedy and reservation greedy evaluated on the same 50
+  reset seeds.
+- Std for learned policies is across the 5 training seeds; std for baselines is
+  across the 50 evaluation episodes. **95% confidence intervals** are two-sided
+  Student-t intervals (across seeds for learned policies, across episodes for
+  baselines) and are tabulated in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 - Checkpoints, TensorBoard-style logs and `runs/` are git-ignored (training is
   CPU-only and deterministic per seed). Re-run `bash scripts/run_all.sh` to
   regenerate the checkpoints and rebuild the committed files under
@@ -412,23 +440,43 @@ digital twin.
 |---|---:|---:|---:|---:|
 | Random policy | −4.67 ± 0.74 | 1.6% ± 5.1% | 0.0% ± 0.0% | 120.0 ± 0.0 |
 | Greedy heuristic (not learned) | 10.58 ± 2.86 | 85.7% ± 16.3% | 46.0% ± 49.8% | 98.9 ± 28.5 |
-| **MAPPO** (learned, 3 seeds) | **12.70 ± 0.25** | **99.8% ± 0.4%** | **99.3% ± 0.9%** | **50.6 ± 2.5** |
-| IPPO (learned, 3 seeds) | 11.12 ± 1.96 | 94.5% ± 7.7% | 84.7% ± 21.7% | 70.1 ± 25.1 |
+| Reservation greedy (not learned, centralised) | 14.03 ± 2.19 | 100.0% ± 0.0% | 100.0% ± 0.0% | 57.7 ± 13.2 |
+| **MAPPO** (learned, 5 seeds) | **12.64 ± 0.21** | **99.8% ± 0.3%** | **99.6% ± 0.8%** | **50.3 ± 2.1** |
+| IPPO (learned, 5 seeds) | 11.38 ± 1.60 | 96.7% ± 6.6% | 90.8% ± 18.4% | 68.9 ± 22.8 |
+
+Return 95% confidence intervals: MAPPO `[12.35, 12.93]`, IPPO `[9.16, 13.61]`,
+reservation greedy `[13.40, 14.66]`, greedy `[9.76, 11.40]`, random
+`[−4.88, −4.45]`.
 
 **Reading the results**
 
-- Both learned methods clear the baselines by a wide margin: random wanders and
-  almost never satisfies demand; the greedy heuristic is a strong hand-coded
-  policy but still stalls or blocks on some layouts.
-- MAPPO's centralised critic produces a higher mean and much lower seed
-  variance (per-seed returns `12.35`, `12.86`, `12.90`) than IPPO (`12.70`,
-  `8.35`, `12.29`). The IPPO gap is driven mainly by seed 1, which reaches only
-  54% full-success episodes; seeds 0 and 2 match MAPPO. With only three seeds
-  this is a sanity-check comparison, not a broad ranking of the two algorithms.
+- Both learned methods beat random and the plain greedy heuristic on mean return
+  and success (return ≈ 12.6 and 11.4 vs 10.6; success 99.6% and 90.8% vs
+  46.0%). MAPPO's 95% return interval `[12.35, 12.93]` is clearly above greedy's
+  `[9.76, 11.40]`; IPPO's wider interval `[9.16, 13.61]` overlaps greedy's
+  because of one weak seed. The simple greedy heuristic still deadlocks head-on
+  on over half the layouts.
+- The **reservation-greedy planner** is the strongest policy on this map:
+  100% demand delivered and 100% success on all 50 evaluation seeds versus
+  99.6% success for MAPPO (one failed episode in seed 0), and its 95% return
+  interval `[13.40, 14.66]` sits above MAPPO's `[12.35, 12.93]`. MAPPO is
+  nevertheless the fastest policy (50.3 vs 57.7 steps) and is a decentralised
+  learned actor, while reservation greedy is a centralised planner with global
+  state. This is the main honest caveat for the learned-vs-heuristic
+  comparison: on a small, static, fully observed grid, good reservation logic
+  goes a long way.
+- MAPPO has a higher mean and much lower seed variance than IPPO. Per-seed
+  returns are `12.35, 12.86, 12.90, 12.55, 12.54` for MAPPO versus `12.70,
+  8.35, 12.29, 11.17, 12.40` for IPPO. The 95% return intervals overlap
+  (`[12.35, 12.93]` vs `[9.16, 13.61]`) because IPPO seed 1 reaches only 54%
+  full-success episodes; the other four IPPO seeds reach 100% success with
+  returns from 11.17 to 12.70. With five seeds this is a provisional comparison,
+  not a broad ranking of the two algorithms.
 - Episodes end as soon as every shop is stocked, so mean steps is also an
-  efficiency measure: MAPPO finishes in about 51 steps on average versus 99 for
-  greedy and 120 (timeout) for random.
-- Per-seed learned results are in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+  efficiency measure: MAPPO finishes in about 50 steps on average, reservation
+  greedy in 58, IPPO in 69, greedy in 99, and random times out at 120.
+- Per-seed learned results and all confidence intervals are in
+  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ![Learning curves](benchmarks/python_learning_curves.png)
 
@@ -492,7 +540,10 @@ claiming a Unity benchmark.
 | Episode end | 120 steps or all demand | controller-managed after all agents act |
 | Demand RNG | NumPy `default_rng(seed)` | `System.Random(seed*1009+17)` |
 | Movement conflicts | sequential in seeded random order; no overlap | sequential in agent execution order; no overlap |
-| Manual play | greedy baseline | `DeliveryAgent.Heuristic` |
+| Manual play | simple greedy (`greedy_action`) | `DeliveryAgent.Heuristic` | same simple greedy rule |
+
+The Python-only `reservation_greedy_action` baseline is not mirrored in Unity;
+it is a centralised benchmark planner, not the manual-play heuristic.
 
 The Python twin is the executable specification and is covered by tests. The
 Unity project follows the same contract but could not be compiled or run in the
@@ -504,14 +555,15 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **24 tests pass** (~1.5 s on CPU).
+Current status: **26 tests pass** (~1.5 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
   interactions, collision blocking (including a regression test that a blocked
   mover's cell cannot be entered and a following-move test that never allows
   shared cells), timeout, completion bonus and reset, ASCII render, random and
-  greedy baseline behaviour.
+  greedy baseline behaviour, and reservation-greedy determinism plus deadlock
+  regression cases with zero blocked moves.
 - `tests/test_mappo.py` — hand-calculated GAE check, action/value shapes and
   deterministic argmax, parameter updates with finite losses, shared-actor/local
   critic configuration, checkpoint round-trip, end-to-end 2-update smoke tests
@@ -561,15 +613,21 @@ Core references:
   required before treating Unity training as a result.
 - **Scope.** The default map is 12×12 with 3 trucks and 4 shops; it is designed
   as a clean testbed, not a realistic city economy.
-- **Statistical strength.** Three training seeds are enough for a sanity check
-  and clear effect sizes, not for narrow claims between methods. In particular,
-  the MAPPO-vs-IPPO gap is largely one weaker IPPO seed. Extend to 5+ seeds and
-  report confidence intervals before drawing strong conclusions.
-- **Strong heuristic, learned improvement.** Greedy already delivers 85.7% of
-  demand (46% full success), but both learned policies beat it here: MAPPO
-  reaches 99.8% delivery (99.3% success) and IPPO 94.5% (84.7% success). A
-  reservation-based greedy variant would be a stronger classical baseline and
-  is future work.
+- **Statistical strength.** Five training seeds with 95% t-intervals separate
+  MAPPO's return from both greedy and reservation greedy (MAPPO `[12.35, 12.93]`
+  vs greedy `[9.76, 11.40]` and reservation greedy `[13.40, 14.66]`), but
+  MAPPO's interval overlaps IPPO's `[9.16, 13.61]`. Four of five IPPO seeds are
+  close to MAPPO and one seed (54% success) drags the mean down. Extend to 10+
+  seeds, more maps and capacity/demand sweeps before treating algorithm rankings
+  as robust.
+- **Strong centralised heuristic.** Both learned policies beat the simple greedy
+  heuristic on mean return and success (though with five seeds IPPO's interval
+  overlaps greedy's), but the reservation-aware planner reaches 100% success on
+  all 50 evaluation seeds — slightly above MAPPO's 99.6% — while using global
+  state and hand-coded coordination. MAPPO is faster (50.3 vs 57.7 steps) and
+  executes decentrally with per-agent actors. Testing the learned policies
+  against the reservation heuristic on larger, partially observed and
+  heterogeneous maps is the right next comparison.
 - **Discrete actions only.** Continuous steering and MADDPG/MATD3-style
   control are future work; discrete actions keep the first milestone small and
   unlock QMIX later.
@@ -592,8 +650,9 @@ and likely interview questions. A concise description you can adapt:
 > with shared group rewards, a procedural C# scene builder and a matching
 > Python digital twin. Implemented from-scratch PyTorch MAPPO/IPPO with GAE and
 > PPO clipping, diagnosed and fixed a policy-collapse local optimum through
-> observation/reward design, and built a reproducible multi-seed benchmark with
-> random and greedy baselines, tests and plots.
+> observation/reward design, and built a reproducible 5-seed benchmark with
+> 95% confidence intervals, random/greedy/reservation-greedy baselines, 26 unit
+> tests and plots.
 
 ## License
 
