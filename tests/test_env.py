@@ -220,6 +220,46 @@ class TestCityEnv(unittest.TestCase):
         self.assertIn("F", text)
         self.assertEqual(len(text.splitlines()), env.rows)
 
+    def test_episode_coordination_telemetry(self) -> None:
+        # Entering an already-served shop is a redundant visit.
+        env = self.make(shop_demand_min=2, shop_demand_max=2)
+        env.reset(seed=2)
+        env.demand[0] = 0
+        env.initial_demand = int(env.demand.sum())
+        env.agent_pos[0] = (9, 4)
+        _, _, _, dones, info = env.step(np.array([2, 0, 0]))  # south onto shop 0
+        self.assertFalse(bool(dones[0]))
+        self.assertEqual(info["redundant_shop_visits"], 1)
+        self.assertEqual(info["episode_redundant_shop_visits"], 1)
+
+        # Deliveries are attributed to the acting truck and accumulate.
+        env = self.make(shop_demand_min=2, shop_demand_max=2)
+        env.reset(seed=5)
+        env.agent_pos[0] = env.shops[0]
+        env.cargo[0] = 1
+        env.demand[:] = 0
+        env.demand[0] = 1
+        env.initial_demand = 1
+        _, _, _, dones, info = env.step(np.array([5, 0, 0]))
+        self.assertTrue(bool(dones[0]))
+        np.testing.assert_array_equal(
+            info["episode_delivered_by_agent"], np.array([1, 0, 0])
+        )
+        np.testing.assert_array_equal(
+            info["delivered_by_agent"], np.array([1, 0, 0])
+        )
+        self.assertEqual(info["blocked_moves"], 0)
+        self.assertEqual(info["invalid_actions"], 0)
+
+        # Counters reset for the next episode.
+        env.reset(seed=6)
+        _, _, _, _, info = env.step(np.array([0, 0, 0]))
+        np.testing.assert_array_equal(
+            info["episode_delivered_by_agent"], np.zeros(3, dtype=np.int64)
+        )
+        self.assertEqual(info["blocked_moves"], 0)
+        self.assertEqual(info["episode_redundant_shop_visits"], 0)
+
 
 class TestBaselines(unittest.TestCase):
     def test_random_action_shape(self) -> None:
@@ -284,6 +324,10 @@ class TestBaselines(unittest.TestCase):
             self.assertTrue(info["success"], msg=f"seed {seed} did not finish")
             self.assertEqual(delivered, info["initial_demand"])
             self.assertEqual(blocked, 0, msg=f"seed {seed} had blocked moves")
+            self.assertEqual(
+                int(info["episode_delivered_by_agent"].sum()), info["initial_demand"]
+            )
+            self.assertEqual(info["blocked_moves"], blocked)
 
 
 if __name__ == "__main__":

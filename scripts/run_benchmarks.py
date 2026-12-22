@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -30,6 +31,7 @@ from coopcity import (  # noqa: E402
     reservation_greedy_action,
 )
 from coopcity.mappo import MAPPO  # noqa: E402
+from coopcity.qmix import QMIX  # noqa: E402
 from coopcity.train import evaluate_agent, evaluate_policy  # noqa: E402
 
 # Two-sided 95% Student-t critical values (df -> t), with interpolation
@@ -79,11 +81,32 @@ def _ci95_from_population_std(std: float, n: int) -> float:
 
 def _add_episode_ci(stats: dict, episodes: int) -> dict:
     out = dict(stats)
-    for key in ("return", "delivered_fraction", "success", "steps"):
+    for key in (
+        "return",
+        "delivered_fraction",
+        "success",
+        "steps",
+        "blocked_moves",
+        "invalid_actions",
+        "redundant_shop_visits",
+        "delivery_imbalance",
+    ):
         out[f"{key}_ci95"] = _ci95_from_population_std(
             stats[f"{key}_std"], episodes
         )
     return out
+
+
+EVAL_METRICS = (
+    "return_mean",
+    "delivered_fraction_mean",
+    "success_mean",
+    "steps_mean",
+    "blocked_moves_mean",
+    "invalid_actions_mean",
+    "redundant_shop_visits_mean",
+    "delivery_imbalance_mean",
+)
 
 
 def _stats_over_seeds(values: list[float]) -> tuple[float, float]:
@@ -122,7 +145,14 @@ def evaluate_runs(
                 raise FileNotFoundError(
                     f"Missing {checkpoint}; train it with coopcity.train first"
                 )
-            agent = MAPPO.from_checkpoint(checkpoint, device="cpu")
+            payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            agent_type = payload.get("agent_type")
+            if agent_type is None:
+                agent_type = "qmix" if "vdn" in payload.get("config", {}) else "mappo"
+            if agent_type in ("qmix", "vdn"):
+                agent = QMIX.from_checkpoint(checkpoint, device="cpu")
+            else:
+                agent = MAPPO.from_checkpoint(checkpoint, device="cpu")
             stats = _add_episode_ci(
                 evaluate_agent(agent, env, eval_episodes, seed_base), eval_episodes
             )
@@ -135,6 +165,7 @@ def evaluate_runs(
                     "seed": seed,
                     "eval": stats,
                     "checkpoint": str(checkpoint),
+                    "config": train_metrics.get("config", {}),
                     "episode_returns": train_metrics.get("episode_returns", []),
                     "eval_history": train_metrics.get("eval_history", []),
                 }
@@ -144,12 +175,7 @@ def evaluate_runs(
 
 def _aggregate_runs(runs: list[dict]) -> dict[str, float]:
     agg: dict[str, float] = {}
-    for key in (
-        "return_mean",
-        "delivered_fraction_mean",
-        "success_mean",
-        "steps_mean",
-    ):
+    for key in EVAL_METRICS:
         values = [r["eval"][key] for r in runs]
         mean, std = _stats_over_seeds(values)
         agg[f"{key}_mean"] = mean
@@ -175,6 +201,8 @@ def _plot(results: dict, out_dir: Path) -> None:
         "reservation_greedy": "#0d9488",
         "mappo": "tab:blue",
         "ippo": "tab:purple",
+        "qmix": "#f59e0b",
+        "vdn": "#db2777",
     }
     short_names = {
         "random": "random",
@@ -182,6 +210,8 @@ def _plot(results: dict, out_dir: Path) -> None:
         "reservation_greedy": "res. greedy",
         "mappo": "MAPPO",
         "ippo": "IPPO",
+        "qmix": "QMIX",
+        "vdn": "VDN",
     }
 
     # Learning curves: rolling training return per algorithm (mean across seeds).
@@ -317,6 +347,46 @@ def _plot(results: dict, out_dir: Path) -> None:
     fig.savefig(out_dir / "python_eval_summary.png")
     plt.close(fig)
 
+    # Coordination costs bar chart with 95% confidence interval error bars.
+    blocked, blocked_ci, redundant, redundant_ci, imbalance, imbalance_ci = (
+        [], [], [], [], [], []
+    )
+    for key in labels:
+        if key in results["baselines"]:
+            stats = results["baselines"][key]
+            blocked.append(stats["blocked_moves_mean"])
+            blocked_ci.append(stats.get("blocked_moves_ci95", 0.0))
+            redundant.append(stats["redundant_shop_visits_mean"])
+            redundant_ci.append(stats.get("redundant_shop_visits_ci95", 0.0))
+            imbalance.append(stats["delivery_imbalance_mean"])
+            imbalance_ci.append(stats.get("delivery_imbalance_ci95", 0.0))
+        else:
+            agg = results["algorithms"][key]["aggregate"]
+            blocked.append(agg["blocked_moves_mean_mean"])
+            blocked_ci.append(agg.get("blocked_moves_mean_ci95", 0.0))
+            redundant.append(agg["redundant_shop_visits_mean_mean"])
+            redundant_ci.append(agg.get("redundant_shop_visits_mean_ci95", 0.0))
+            imbalance.append(agg["delivery_imbalance_mean_mean"])
+            imbalance_ci.append(agg.get("delivery_imbalance_mean_ci95", 0.0))
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.2))
+    panels = [
+        (axes[0], blocked, blocked_ci, "blocked moves / episode", "Blocked moves (95% CI)"),
+        (axes[1], redundant, redundant_ci, "redundant shop visits / episode", "Redundant visits (95% CI)"),
+        (axes[2], imbalance, imbalance_ci, "delivered-crate range across trucks", "Delivery imbalance (95% CI)"),
+    ]
+    for ax, values, errors, ylabel, title in panels:
+        ax.bar(
+            x, values, yerr=errors, capsize=4, color=bar_colors,
+            error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
+        )
+        ax.set_xticks(x, [short_names.get(k, k.upper()) for k in labels])
+        ax.tick_params(axis="x", rotation=25)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(out_dir / "python_coordination.png")
+    plt.close(fig)
+
 
 def _write_markdown(results: dict, path: Path) -> None:
     lines = [
@@ -324,9 +394,11 @@ def _write_markdown(results: dict, path: Path) -> None:
         "",
         "Generated by `scripts/run_benchmarks.py`.",
         "",
-        f"- Training budget: {results['protocol']['updates']} PPO updates × "
-        f"{results['protocol']['rollout_steps']} rollout steps "
-        f"({results['protocol']['env_steps']:,} environment steps per seed)",
+        f"- Training budget: {results['protocol']['updates']} outer updates × "
+        f"{results['protocol']['rollout_steps']} environment steps = "
+        f"**{results['protocol']['env_steps']:,} environment steps per seed**. "
+        "PPO policies take one update per outer step; QMIX/VDN take off-policy "
+        "gradient steps inside each rollout after warmup.",
         f"- Seeds: `{results['protocol']['seeds']}`",
         f"- Deterministic evaluation: {results['protocol']['eval_episodes']} held-out episodes "
         f"(reset seeds {results['protocol']['eval_seed_base']}.."
@@ -433,6 +505,50 @@ def _write_markdown(results: dict, path: Path) -> None:
 
     lines += [
         "",
+        "## Coordination metrics",
+        "",
+        "Additional episode-level coordination costs from the same held-out evaluation.",
+        "`Blocked moves` counts rejected movement attempts, `invalid actions` counts invalid",
+        "interactions, `redundant visits` counts entries onto a shop with zero remaining",
+        "demand, and `delivery imbalance` is max − min crates delivered across trucks.",
+        "",
+        "| Policy | Blocked moves/ep | Invalid actions/ep | Redundant visits/ep | Delivery imbalance |",
+        "|---|---:|---:|---:|---:|",
+    ]
+
+    def coord_row(name: str, stats: dict) -> str:
+        return (
+            f"| {name} "
+            f"| {stats['blocked_moves_mean']:.2f} ± {stats['blocked_moves_std']:.2f} "
+            f"| {stats['invalid_actions_mean']:.2f} ± {stats['invalid_actions_std']:.2f} "
+            f"| {stats['redundant_shop_visits_mean']:.2f} ± {stats['redundant_shop_visits_std']:.2f} "
+            f"| {stats['delivery_imbalance_mean']:.2f} ± {stats['delivery_imbalance_std']:.2f} |"
+        )
+
+    baseline_names = {
+        "random": "Random policy",
+        "greedy": "Greedy heuristic",
+        "reservation_greedy": "Reservation greedy",
+    }
+    for key in ("random", "greedy", "reservation_greedy"):
+        if key in results["baselines"]:
+            lines.append(coord_row(baseline_names[key], results["baselines"][key]))
+    coord_metrics = (
+        "blocked_moves_mean",
+        "invalid_actions_mean",
+        "redundant_shop_visits_mean",
+        "delivery_imbalance_mean",
+    )
+    for algo, data in results["algorithms"].items():
+        agg = data["aggregate"]
+        stats: dict[str, float] = {}
+        for metric in coord_metrics:
+            stats[metric] = agg[f"{metric}_mean"]
+            stats[metric.replace("_mean", "_std")] = agg[f"{metric}_std"]
+        lines.append(coord_row(f"{algo.upper()} (learned)", stats))
+
+    lines += [
+        "",
         "## Per-seed learned policy evaluation",
         "",
         "| Algorithm | Seed | Eval return | Demand delivered | Success rate |",
@@ -453,6 +569,7 @@ def _write_markdown(results: dict, path: Path) -> None:
         "- `benchmarks/python_results.json` — all protocol settings, per-seed metrics and learning curves.",
         "- `benchmarks/python_learning_curves.png` — training and evaluation curves.",
         "- `benchmarks/python_eval_summary.png` — final eval comparison.",
+        "- `benchmarks/python_coordination.png` — blocked moves, redundant visits and delivery imbalance.",
         "",
         "The Unity ML-Agents environment mirrors the same observation, action, reward",
         "and episode semantics. This benchmark runs the Python digital twin so it is fast and",
@@ -464,7 +581,12 @@ def _write_markdown(results: dict, path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--algos", nargs="+", default=["mappo", "ippo"], choices=["mappo", "ippo"])
+    p.add_argument(
+        "--algos",
+        nargs="+",
+        default=["mappo", "ippo", "qmix", "vdn"],
+        choices=["mappo", "ippo", "qmix", "vdn"],
+    )
     p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     p.add_argument("--eval-episodes", type=int, default=50)
     p.add_argument("--eval-seed-base", type=int, default=1000)

@@ -357,6 +357,7 @@ class MAPPO:
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
+                "agent_type": "mappo",
                 "config": asdict(self.cfg),
                 "actors": self.actors.state_dict(),
                 "critic": self.critic.state_dict(),

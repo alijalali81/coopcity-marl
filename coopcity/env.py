@@ -121,6 +121,11 @@ class CoopCityEnv:
         self.step_count = 0
         self.done = False
         self._episode = 0
+        # Cumulative coordination telemetry for the current episode.
+        self.delivered_by_agent = np.zeros(self.num_agents, dtype=np.int64)
+        self.blocked_moves = 0
+        self.invalid_actions = 0
+        self.redundant_shop_visits = 0
 
     # ------------------------------------------------------------------ geometry
     def is_walkable(self, cell: tuple[int, int]) -> bool:
@@ -240,6 +245,10 @@ class CoopCityEnv:
         self.cargo = np.zeros(self.num_agents, dtype=np.int64)
         self.step_count = 0
         self.done = False
+        self.delivered_by_agent = np.zeros(self.num_agents, dtype=np.int64)
+        self.blocked_moves = 0
+        self.invalid_actions = 0
+        self.redundant_shop_visits = 0
         return self.observations(), self.global_state()
 
     def _target_cells(self, agent_index: int) -> list[tuple[int, int]]:
@@ -281,6 +290,8 @@ class CoopCityEnv:
         delivered = 0
         blocked = 0
         invalid = 0
+        redundant_shop_visits = 0
+        delivered_by_agent = np.zeros(self.num_agents, dtype=np.int64)
 
         # Shaping uses the target set that was relevant *before* the action,
         # so picking up or delivering does not itself create a potential jump.
@@ -312,6 +323,11 @@ class CoopCityEnv:
                 occupied.discard(old_cell)
                 occupied.add(target)
                 self.agent_pos[i] = target
+                # Count entries onto a shop that no longer has any demand
+                # (before interactions are resolved).
+                shop_index = self._shop_index(target)
+                if shop_index >= 0 and int(self.demand[shop_index]) == 0:
+                    redundant_shop_visits += 1
             else:
                 blocked += 1
                 team_reward -= self.cfg.invalid_penalty
@@ -337,6 +353,7 @@ class CoopCityEnv:
                         self.cargo[i] -= amount
                         self.demand[shop_index] -= amount
                         delivered += amount
+                        delivered_by_agent[i] += amount
                         team_reward += self.cfg.delivery_reward * amount
                     else:
                         invalid += 1
@@ -364,6 +381,10 @@ class CoopCityEnv:
         team_reward -= self.cfg.step_penalty * self.num_agents
 
         self.step_count += 1
+        self.delivered_by_agent += delivered_by_agent
+        self.blocked_moves += blocked
+        self.invalid_actions += invalid
+        self.redundant_shop_visits += redundant_shop_visits
         if self.remaining_demand == 0:
             team_reward += self.cfg.completion_bonus
             self.done = True
@@ -377,12 +398,18 @@ class CoopCityEnv:
             "delivered": delivered,
             "blocked": blocked,
             "invalid": invalid,
+            "redundant_shop_visits": redundant_shop_visits,
             "remaining_demand": self.remaining_demand,
             "initial_demand": self.initial_demand,
             "success": bool(self.remaining_demand == 0),
             "agent_positions": self.agent_pos.copy(),
             "cargo": self.cargo.copy(),
             "demand": self.demand.copy(),
+            "delivered_by_agent": delivered_by_agent.copy(),
+            "episode_delivered_by_agent": self.delivered_by_agent.copy(),
+            "blocked_moves": self.blocked_moves,
+            "invalid_actions": self.invalid_actions,
+            "episode_redundant_shop_visits": self.redundant_shop_visits,
         }
         return self.observations(), self.global_state(), rewards, dones, info
 

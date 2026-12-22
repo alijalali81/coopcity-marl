@@ -7,10 +7,14 @@ SEEDS=(0 1 2 3 4)
 if [[ -n "${SEEDS_OVERRIDE:-}" ]]; then
   read -r -a SEEDS <<< "${SEEDS_OVERRIDE}"
 fi
+ALGOS=(mappo ippo qmix vdn)
+if [[ -n "${ALGOS_OVERRIDE:-}" ]]; then
+  read -r -a ALGOS <<< "${ALGOS_OVERRIDE}"
+fi
 UPDATES="${UPDATES:-1500}"
 ROLLOUT="${ROLLOUT_STEPS:-256}"
 
-for algo in mappo ippo; do
+for algo in "${ALGOS[@]}"; do
   for seed in "${SEEDS[@]}"; do
     echo "=== training ${algo} seed ${seed} ==="
     python3 -m coopcity.train \
@@ -26,7 +30,7 @@ for algo in mappo ippo; do
 done
 
 python3 scripts/run_benchmarks.py \
-  --algos mappo ippo \
+  --algos "${ALGOS[@]}" \
   --seeds "${SEEDS[@]}" \
   --eval-episodes 50 \
   --updates "${UPDATES}" \

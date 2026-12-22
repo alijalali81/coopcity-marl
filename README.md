@@ -21,9 +21,9 @@ The repository contains two implementations of the same task:
    game-development / agent-deployment side.
 2. **Python digital twin** (`coopcity/`) — a fast, deterministic, unit-tested
    reimplementation of the exact observation, action, reward and episode
-   contract, plus from-scratch PyTorch **MAPPO** and **IPPO** trainers and
-   reference baselines. This is the reproducible research side; it runs on a
-   CPU laptop without Unity.
+   contract, plus from-scratch PyTorch **MAPPO**, **IPPO**, **QMIX** and **VDN**
+   trainers and reference baselines. This is the reproducible research side; it
+   runs on a CPU laptop without Unity.
 
 > **Project status.** The Python twin, tests, training and benchmarks are
 > implemented and runnable. The Unity project source is complete but was
@@ -92,9 +92,9 @@ gap:
   deterministic seeding, a fast reference twin, baselines (random, greedy and a
   centralised reservation heuristic), held-out deterministic evaluation,
   committed multi-seed results with 95% confidence intervals and tests.
-- **Extensible design:** discrete actions make QMIX/value factorisation a
-  natural next step; heterogeneous factories/trucks, warehouses, continuous
-  steering and visual sensors are on the roadmap.
+- **Extensible design:** discrete actions support both PPO variants and
+  value-factorisation baselines (QMIX/VDN); heterogeneous factories/trucks,
+  warehouses, continuous steering and visual sensors are on the roadmap.
 
 Further reading: [`docs/research.md`](docs/research.md) (landscape and idea
 exploration), [`docs/design.md`](docs/design.md) (exact specification and
@@ -121,21 +121,28 @@ talking points).
 **Python digital twin (`coopcity/`)**
 
 - `CoopCityEnv`: pure-NumPy batched environment with seeded resets, ASCII
-  renderer and exact parity with the Unity specification.
+  renderer, exact parity with the Unity specification and read-only coordination
+  telemetry (deliveries per truck, blocked moves, invalid actions, redundant
+  shop visits).
 - `baselines.py`: random policy, nearest-target greedy heuristic, and a
   centralised reservation-aware greedy planner.
 - `mappo.py`: compact PyTorch MAPPO/IPPO with categorical actors, centralised
   or local critics, GAE, PPO clipping, entropy bonus, checkpointing.
-- `train.py`: training loop with deterministic held-out evaluation, logging,
-  checkpoints and learning-curve plots.
+- `qmix.py`: compact PyTorch QMIX/VDN with per-agent Q-networks, monotonic
+  hyper-network mixer (or additive VDN mixer), replay buffer, double-Q targets
+  and target networks.
+- `train.py`: training and evaluation loop for MAPPO, IPPO, QMIX and VDN with
+  deterministic held-out evaluation, logging, checkpoints and learning curves.
 - `scripts/run_benchmarks.py`: evaluates baselines and trained checkpoints,
-  writes JSON/markdown/plots.
-- `tests/`: 26 unit tests (environment, MAPPO/IPPO, Python↔Unity spec parity).
+  writes JSON/markdown/plots, including coordination metrics and 95% CIs.
+- `tests/`: unit tests (environment, MAPPO/IPPO, QMIX/VDN, Python↔Unity spec
+  parity).
 
 **Committed research artifacts**
 
 - `benchmarks/RESULTS.md`, `benchmarks/python_results.json`,
-  `benchmarks/python_learning_curves.png`, `benchmarks/python_eval_summary.png`.
+  `benchmarks/python_learning_curves.png`, `benchmarks/python_eval_summary.png`,
+  `benchmarks/python_coordination.png`.
 
 ## Repository layout
 
@@ -149,6 +156,7 @@ talking points).
 │   ├── env.py                     # CoopCityEnv, CityConfig, map, rewards
 │   ├── baselines.py               # random, greedy and reservation-greedy policies
 │   ├── mappo.py                   # MAPPO/IPPO implementation
+│   ├── qmix.py                    # QMIX/VDN implementation
 │   └── train.py                   # training + evaluation CLI
 ├── scripts/
 │   ├── run_benchmarks.py          # evaluate baselines/checkpoints, write results
@@ -157,6 +165,7 @@ talking points).
 ├── tests/
 │   ├── test_env.py                # environment, rewards, collisions, baselines
 │   ├── test_mappo.py              # GAE, MAPPO/IPPO, checkpoint, training smoke
+│   ├── test_qmix.py               # QMIX/VDN mixer, buffer, update, trainer smoke
 │   └── test_parity.py             # Unity C# constants/config vs Python twin
 ├── config/
 │   └── coopcity_ppo.yaml          # Unity ML-Agents PPO config
@@ -187,7 +196,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (26 tests, ~1.5 s on CPU).
+# Run the test suite (37 tests, ~2 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -207,6 +216,10 @@ PY
 # Train one MAPPO run (1500 updates ~ 3-4 min CPU; writes runs/mappo_seed0/).
 python3 -m coopcity.train --algo mappo --updates 1500 --seed 0 \
   --save-dir runs/mappo_seed0
+
+# Train one QMIX run with the same 384k environment-step budget.
+python3 -m coopcity.train --algo qmix --updates 1500 --seed 0 \
+  --save-dir runs/qmix_seed0
 
 # Train all benchmark runs and rebuild benchmarks/ (serial, longer).
 bash scripts/run_all.sh
@@ -394,15 +407,35 @@ Same PPO/GAE machinery with **local critics** (one per agent on its 35-float
 observation), per-agent actors and no global state. It isolates the value of
 centralised training.
 
-### Why MAPPO/IPPO first?
+### QMIX and VDN (value factorisation)
+
+- Per-agent Q-networks `35 → 128 → 128 → 6` over local observations (ReLU,
+  orthogonal init).
+- **QMIX:** a monotonic hyper-network mixer conditioned on the global state
+  (110-dim) combines per-agent Q-values into `Q_tot`. Mixing weights are
+  positive and normalised by softmax (over agents, then over mixer units), so
+  `∂Q_tot/∂Q_i ≥ 0` and `Q_tot` stays at the scale of agent utilities instead
+  of diverging through multiplicative weight growth.
+- **VDN:** the same agents with an additive mixer `Q_tot = Σ_i Q_i`.
+- Off-policy training: circular replay buffer (50k transitions), batch 64,
+  double-Q targets (online agents select next actions, target networks
+  evaluate), target networks synced every 200 gradient steps, linear
+  ε-greedy annealed from 1.0 to 0.05 over the first 50,000 environment steps,
+  one gradient step every 4 environment steps after a 2,000-step warmup.
+  QMIX uses a 64-unit mixer.
+- Defaults: Adam `lr=1e-4` for both value-based methods (the learning rate is
+  registered in each checkpoint's `config`).
+
+### Why PPO first, then QMIX/VDN?
 
 The task is discrete, cooperative and CPU-friendly, and MAPPO/IPPO have clean,
 reproducible implementations with few moving parts. They also expose the central
 research question directly: does a global-state critic help when the reward is
-shared and coordination matters? Unity ML-Agents ships PPO and MA-POCA, giving
-a natural bridge on the Unity side. QMIX/VDN on the discrete twin, HAPPO for
-heterogeneous fleets and MADDPG/MATD3 for continuous steering are planned in
-[`docs/roadmap.md`](docs/roadmap.md).
+shared and coordination matters? QMIX/VDN add the value-factorisation view:
+does a monotonic mixer beat a linear sum when agents share a reward and must
+coordinate? Unity ML-Agents ships PPO and MA-POCA, giving a natural bridge on
+the Unity side. HAPPO for heterogeneous fleets and MADDPG/MATD3 for continuous
+steering remain planned in [`docs/roadmap.md`](docs/roadmap.md).
 
 ### Design note: fixing the "stay still" local optimum
 
@@ -555,7 +588,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **26 tests pass** (~1.5 s on CPU).
+Current status: **37 tests pass** (~2 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -568,6 +601,12 @@ Current status: **26 tests pass** (~1.5 s on CPU).
   deterministic argmax, parameter updates with finite losses, shared-actor/local
   critic configuration, checkpoint round-trip, end-to-end 2-update smoke tests
   for both MAPPO and IPPO including JSON metrics and final evaluation keys.
+- `tests/test_qmix.py` — VDN sum and QMIX monotonicity, replay-buffer wrap and
+  sampling shapes, deterministic argmax, finite update loss/parameter changes
+  and target sync, checkpoint round-trip, epsilon schedule, and end-to-end
+  QMIX/VDN trainer smoke tests with coordination metrics.
+- `tests/test_env.py` also covers coordination telemetry accounting (per-agent
+  deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
   entity cells, observation-size formula, behavior name and PPO YAML match the
   Python twin, and that the Unity scripts use `SimpleMultiAgentGroup` and one
@@ -630,9 +669,15 @@ Core references:
   heterogeneous maps is the right next comparison.
 - **Discrete actions only.** Continuous steering and MADDPG/MATD3-style
   control are future work; discrete actions keep the first milestone small and
-  unlock QMIX later.
-- **No QMIX yet.** Value factorisation is a natural fit for the discrete twin
-  and is planned in M5.
+  support PPO and value-factorisation (QMIX/VDN) baselines.
+- **QMIX mixer normalisation.** QMIX uses softmax-normalised positive mixing
+  weights rather than unnormalised `abs` weights: unnormalised weights diverged
+  on this task through multiplicative positive feedback, echoing the well-known
+  QMIX stability sensitivity. This is a documented adaptation, not canonical
+  QMIX, and should be compared with weight-scheme ablations on more tasks.
+- **Coordination telemetry is Python-only.** Redundant-visit, blocked-move and
+  delivery-imbalance metrics are computed in the Python twin's evaluation; the
+  Unity C# runtime does not yet emit matching counters.
 - **Reward shaping.** Shaping and pickup rewards were chosen after diagnosing
   the stay-still local optimum; an ablation grid is needed to quantify each
   term's contribution.
@@ -648,11 +693,13 @@ and likely interview questions. A concise description you can adapt:
 
 > Built **CoopCity**, a Unity ML-Agents cooperative city-logistics simulation
 > with shared group rewards, a procedural C# scene builder and a matching
-> Python digital twin. Implemented from-scratch PyTorch MAPPO/IPPO with GAE and
-> PPO clipping, diagnosed and fixed a policy-collapse local optimum through
-> observation/reward design, and built a reproducible 5-seed benchmark with
-> 95% confidence intervals, random/greedy/reservation-greedy baselines, 26 unit
-> tests and plots.
+> Python digital twin. Implemented from-scratch PyTorch MAPPO/IPPO and QMIX/VDN
+> with GAE, PPO clipping, replay and monotonic value mixing; diagnosed and fixed
+> a policy-collapse local optimum through observation/reward design; added
+> coordination telemetry (blocked moves, redundant shop visits, delivery
+> imbalance); and built a reproducible 5-seed benchmark with 95% confidence
+> intervals, random/greedy/reservation-greedy baselines, 37 unit tests and
+> plots.
 
 ## License
 
