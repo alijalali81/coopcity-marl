@@ -33,7 +33,7 @@ The repository contains two implementations of the same task:
 > and the honest [limitations](#limitations).
 
 <p align="center">
-  <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO and IPPO" width="900">
+  <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO, IPPO, QMIX and VDN" width="900">
 </p>
 
 ## Demo video: Python digital twin
@@ -55,7 +55,7 @@ with `python3 scripts/make_python_demo.py` (Matplotlib → FFmpeg); see
 [Quick start: Python twin](#quick-start-python-twin).
 
 <p align="center">
-  <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO and IPPO" width="900">
+  <img src="benchmarks/python_learning_curves.png" alt="Training and evaluation curves for MAPPO, IPPO, QMIX and VDN" width="900">
 </p>
 
 ## Contents
@@ -452,10 +452,12 @@ All reported numbers evaluate the **final checkpoint deterministically**
 (argmax actions) on **50 held-out reset seeds** `1000..1049` in the Python
 digital twin.
 
-- Algorithms: MAPPO (per-agent actors, centralised critic) and IPPO.
-- Seeds: `0, 1, 2, 3, 4`; 1,500 PPO updates × 256 rollout steps = **384,000
+- Algorithms: MAPPO and IPPO (on-policy PPO) plus QMIX and VDN (off-policy
+  value factorisation with a replay buffer and target networks).
+- Seeds: `0, 1, 2, 3, 4`; 1,500 outer updates × 256 rollout steps = **384,000
   environment steps per seed** (each environment step includes 3 agent
-  actions). Hidden size 128, CPU.
+  actions). PPO takes one update per outer step; QMIX/VDN take up to 64
+  gradient steps per outer step after warmup. Hidden size 128, CPU.
 - Monitoring during training used `--eval-every 100 --eval-episodes 20`; final
   benchmark re-evaluation uses 50 episodes.
 - Baselines: random, greedy and reservation greedy evaluated on the same 50
@@ -474,46 +476,67 @@ digital twin.
 | Random policy | −4.67 ± 0.74 | 1.6% ± 5.1% | 0.0% ± 0.0% | 120.0 ± 0.0 |
 | Greedy heuristic (not learned) | 10.58 ± 2.86 | 85.7% ± 16.3% | 46.0% ± 49.8% | 98.9 ± 28.5 |
 | Reservation greedy (not learned, centralised) | 14.03 ± 2.19 | 100.0% ± 0.0% | 100.0% ± 0.0% | 57.7 ± 13.2 |
-| **MAPPO** (learned, 5 seeds) | **12.64 ± 0.21** | **99.8% ± 0.3%** | **99.6% ± 0.8%** | **50.3 ± 2.1** |
+| MAPPO (learned, 5 seeds) | 12.64 ± 0.21 | 99.8% ± 0.3% | 99.6% ± 0.8% | 50.3 ± 2.1 |
 | IPPO (learned, 5 seeds) | 11.38 ± 1.60 | 96.7% ± 6.6% | 90.8% ± 18.4% | 68.9 ± 22.8 |
+| **QMIX** (learned, 5 seeds) | **12.95 ± 0.28** | **99.7% ± 0.5%** | **98.4% ± 2.3%** | **48.2 ± 5.0** |
+| VDN (learned, 5 seeds) | 12.78 ± 0.11 | 100.0% ± 0.1% | 99.6% ± 0.8% | 48.4 ± 1.5 |
 
 Return 95% confidence intervals: MAPPO `[12.35, 12.93]`, IPPO `[9.16, 13.61]`,
-reservation greedy `[13.40, 14.66]`, greedy `[9.76, 11.40]`, random
-`[−4.88, −4.45]`.
+QMIX `[12.55, 13.34]`, VDN `[12.62, 12.94]`, reservation greedy
+`[13.40, 14.66]`, greedy `[9.76, 11.40]`, random `[−4.88, −4.45]`.
 
 **Reading the results**
 
-- Both learned methods beat random and the plain greedy heuristic on mean return
-  and success (return ≈ 12.6 and 11.4 vs 10.6; success 99.6% and 90.8% vs
-  46.0%). MAPPO's 95% return interval `[12.35, 12.93]` is clearly above greedy's
-  `[9.76, 11.40]`; IPPO's wider interval `[9.16, 13.61]` overlaps greedy's
-  because of one weak seed. The simple greedy heuristic still deadlocks head-on
-  on over half the layouts.
+- All four learned methods beat random and the plain greedy heuristic on mean
+  return and success (returns 11.4–13.0 vs 10.6; success 90.8–99.6% vs 46.0%).
+  QMIX and VDN have the highest point estimates (`12.95` and `12.78`) and the
+  shortest episodes (`48.2` and `48.4` steps), but their 95% return intervals
+  overlap MAPPO's `[12.35, 12.93]` and each other, so five seeds do not rank
+  PPO against value factorisation. IPPO's wider interval `[9.16, 13.61]`
+  overlaps greedy's because of one weak seed. The simple greedy heuristic still
+  deadlocks head-on on over half the layouts.
 - The **reservation-greedy planner** is the strongest policy on this map:
-  100% demand delivered and 100% success on all 50 evaluation seeds versus
-  99.6% success for MAPPO (one failed episode in seed 0), and its 95% return
-  interval `[13.40, 14.66]` sits above MAPPO's `[12.35, 12.93]`. MAPPO is
-  nevertheless the fastest policy (50.3 vs 57.7 steps) and is a decentralised
-  learned actor, while reservation greedy is a centralised planner with global
-  state. This is the main honest caveat for the learned-vs-heuristic
+  100% demand delivered and 100% success on all 50 evaluation seeds, and its
+  95% return interval `[13.40, 14.66]` sits above every learned interval
+  (QMIX upper bound `13.34`, VDN `12.94`, MAPPO `12.93`). QMIX, VDN and MAPPO
+  are faster (48.2, 48.4 and 50.3 steps vs 57.7), and the learned policies are
+  decentralised actors while reservation greedy is a centralised planner with
+  global state. This is the main honest caveat for the learned-vs-heuristic
   comparison: on a small, static, fully observed grid, good reservation logic
   goes a long way.
+- Value factorisation is competitive without reward shaping of the mixer:
+  QMIX per-seed returns are `13.03, 13.07, 13.12, 12.38, 13.13` (seed 3 has
+  94% success and pulls mean success down to 98.4%), and VDN's are `12.86,
+  12.84, 12.71, 12.91, 12.59` with 99.6% success (one missed completion across
+  250 evaluation episodes). Both reduce delivery imbalance across trucks
+  compared with MAPPO/IPPO (see the coordination metrics below and in
+  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)).
 - MAPPO has a higher mean and much lower seed variance than IPPO. Per-seed
   returns are `12.35, 12.86, 12.90, 12.55, 12.54` for MAPPO versus `12.70,
   8.35, 12.29, 11.17, 12.40` for IPPO. The 95% return intervals overlap
   (`[12.35, 12.93]` vs `[9.16, 13.61]`) because IPPO seed 1 reaches only 54%
   full-success episodes; the other four IPPO seeds reach 100% success with
   returns from 11.17 to 12.70. With five seeds this is a provisional comparison,
-  not a broad ranking of the two algorithms.
+  not a broad ranking of the algorithms.
+- **Coordination costs** (per episode, held-out evaluation): the hand-coded
+  policies make fewer blocked moves (reservation greedy `0.00`, greedy `0.80`)
+  than the learned policies (MAPPO `4.15`, QMIX `5.58`, VDN `7.12`, IPPO
+  `18.12`). Among learned policies, QMIX and VDN produce much more balanced
+  delivery across trucks (delivery imbalance `2.47` and `2.04` crates) than
+  MAPPO (`4.58`) or IPPO (`5.68`), close to reservation greedy (`0.88`), but
+  spend `1.06` and `2.21` invalid interactions and `4.70`/`3.84` redundant shop
+  visits per episode. MAPPO and IPPO make no invalid interactions.
 - Episodes end as soon as every shop is stocked, so mean steps is also an
-  efficiency measure: MAPPO finishes in about 50 steps on average, reservation
-  greedy in 58, IPPO in 69, greedy in 99, and random times out at 120.
+  efficiency measure: QMIX `48.2`, VDN `48.4`, MAPPO `50.3`, reservation greedy
+  `57.7`, IPPO `68.9`, greedy `98.9`, and random times out at `120`.
 - Per-seed learned results and all confidence intervals are in
   [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ![Learning curves](benchmarks/python_learning_curves.png)
 
 ![Evaluation summary](benchmarks/python_eval_summary.png)
+
+![Coordination metrics](benchmarks/python_coordination.png)
 
 Full per-seed numbers and JSON: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md),
 [`benchmarks/python_results.json`](benchmarks/python_results.json).
@@ -653,20 +676,22 @@ Core references:
 - **Scope.** The default map is 12×12 with 3 trucks and 4 shops; it is designed
   as a clean testbed, not a realistic city economy.
 - **Statistical strength.** Five training seeds with 95% t-intervals separate
-  MAPPO's return from both greedy and reservation greedy (MAPPO `[12.35, 12.93]`
-  vs greedy `[9.76, 11.40]` and reservation greedy `[13.40, 14.66]`), but
-  MAPPO's interval overlaps IPPO's `[9.16, 13.61]`. Four of five IPPO seeds are
-  close to MAPPO and one seed (54% success) drags the mean down. Extend to 10+
-  seeds, more maps and capacity/demand sweeps before treating algorithm rankings
-  as robust.
-- **Strong centralised heuristic.** Both learned policies beat the simple greedy
-  heuristic on mean return and success (though with five seeds IPPO's interval
-  overlaps greedy's), but the reservation-aware planner reaches 100% success on
-  all 50 evaluation seeds — slightly above MAPPO's 99.6% — while using global
-  state and hand-coded coordination. MAPPO is faster (50.3 vs 57.7 steps) and
-  executes decentrally with per-agent actors. Testing the learned policies
-  against the reservation heuristic on larger, partially observed and
-  heterogeneous maps is the right next comparison.
+  the learned policies from greedy on return (MAPPO `[12.35, 12.93]`, QMIX
+  `[12.55, 13.34]`, VDN `[12.62, 12.94]` vs greedy `[9.76, 11.40]`), but
+  MAPPO, QMIX and VDN intervals overlap each other, and IPPO's `[9.16, 13.61]`
+  overlaps all of them and greedy because one seed reaches 54% success.
+  Reservation greedy's `[13.40, 14.66]` sits above all four learned intervals.
+  Extend to 10+ seeds, more maps and capacity/demand sweeps before treating
+  algorithm rankings as robust.
+- **Strong centralised heuristic.** All four learned policies beat the simple
+  greedy heuristic on mean return and success, but the reservation-aware planner
+  reaches 100% success on all 50 evaluation seeds — slightly above MAPPO
+  (99.6%), QMIX (98.4%) and VDN (99.6%) — while using global state and
+  hand-coded coordination. The learned policies are faster (QMIX 48.2, VDN
+  48.4 and MAPPO 50.3 steps vs 57.7) and execute decentrally with per-agent
+  actors. Testing the learned policies against the reservation heuristic on
+  larger, partially observed and heterogeneous maps is the right next
+  comparison.
 - **Discrete actions only.** Continuous steering and MADDPG/MATD3-style
   control are future work; discrete actions keep the first milestone small and
   support PPO and value-factorisation (QMIX/VDN) baselines.

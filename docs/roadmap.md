@@ -19,9 +19,12 @@
   → goods), warehouses as intermediate storage, multiple goods types,
   heterogeneous truck capacities/speeds, dynamic demand arrivals.
 - **M5 — More algorithms (partially done).** QMIX/VDN on the discrete twin are
-  implemented with a normalised monotonic mixer, replay buffer and 5-seed
-  benchmark. HAPPO for heterogeneous fleets, MA-POCA in Unity (built into
-  ML-Agents) and continuous steering controllers for MADDPG/MATD3 remain.
+  implemented with a normalised monotonic mixer, replay buffer and a 5-seed
+  benchmark: QMIX return `12.95 ± 0.28` (`[12.55, 13.34]`), VDN `12.78 ± 0.11`
+  (`[12.62, 12.94]`), both overlapping MAPPO's `[12.35, 12.93]`, with 98.4%
+  and 99.6% success and shorter episodes (~48 steps). HAPPO for heterogeneous
+  fleets, MA-POCA in Unity (built into ML-Agents) and continuous steering
+  controllers for MADDPG/MATD3 remain.
 - **M6 — Hierarchical coordination.** A dispatcher assigns shops to trucks
   while low-level policies navigate; compare against flat MAPPO and greedy
   dispatch.
@@ -50,14 +53,21 @@
    whose demand is already zero); evaluation aggregates these plus delivery
    imbalance (max − min crates delivered across trucks) with 95% CIs in
    `benchmarks/RESULTS.md` and `python_coordination.png`. These are read-only
-   telemetry and do not change dynamics or reward.
+   telemetry and do not change dynamics or reward. First results: the learned
+   policies make more blocked moves than greedy/reservation greedy (MAPPO
+   4.15, QMIX 5.58, VDN 7.12, IPPO 18.12 vs greedy 0.80, reservation 0.00),
+   while QMIX/VDN balance deliveries much better across trucks (imbalance 2.47
+   and 2.04 vs MAPPO 4.58, IPPO 5.68, reservation 0.88). QMIX/VDN still record
+   invalid interactions (1.06/2.21) and redundant shop visits (4.70/3.84) per
+   episode; PPO variants record zero invalid interactions.
 5. **Greedy baseline improvement (done).** `reservation_greedy_action` adds
    shop-demand/factory reservations, priority move planning and corridor
    yielding to the simple greedy rule. It reaches 100% delivery and success
    with zero blocked moves across the 50 evaluation seeds (return 14.03, 57.7
-   steps), beating MAPPO on completion while MAPPO remains faster. Next:
-   ablate each mechanism (reservations vs yielding) and test on larger maps
-   where centralised planning becomes harder.
+   steps), beating all learned policies on completion while the learned
+   policies remain faster. Next: ablate each mechanism (reservations vs
+   yielding) and test on larger maps where centralised planning becomes
+   harder.
 
 ## Resume / interview framing
 
@@ -98,4 +108,10 @@ delivery that followed several pickups and teammate actions, while each IPPO
 critic only sees its own local view. Also note the caveat: with 5 seeds and a
 small map, the 95% return intervals still overlap and one weak IPPO seed drives
 most of the gap, so this is a provisional benchmark rather than a broad
-empirical claim.
+empirical claim. A second useful question is *"Did value factorisation beat
+MAPPO?"* Answer: QMIX and VDN matched MAPPO on return and were slightly faster,
+with 95% intervals overlapping heavily; QMIX needed softmax-normalised
+monotonic mixing weights to avoid the multiplicative `abs`-weight divergence
+seen in pilots, and both value-based policies produced more balanced deliveries
+across trucks but spent more invalid interactions/redundant visits. With five
+seeds this supports "competitive", not "better".

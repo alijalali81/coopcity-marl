@@ -333,6 +333,7 @@ def _plot(results: dict, out_dir: Path) -> None:
         error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
     )
     axes[0].set_xticks(x, [short_names.get(k, k.upper()) for k in labels])
+    axes[0].tick_params(axis="x", rotation=25)
     axes[0].set_ylabel("deterministic evaluation return")
     axes[0].set_title("Team return (95% CI)")
     axes[1].bar(
@@ -340,6 +341,7 @@ def _plot(results: dict, out_dir: Path) -> None:
         error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
     )
     axes[1].set_xticks(x, [short_names.get(k, k.upper()) for k in labels])
+    axes[1].tick_params(axis="x", rotation=25)
     axes[1].set_ylim(0, 1.08)
     axes[1].set_ylabel("fraction of demand delivered")
     axes[1].set_title("Delivery completion (95% CI)")
