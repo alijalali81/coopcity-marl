@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Train MAPPO or IPPO on CoopCity and evaluate deterministic policies.
+"""Train MAPPO, IPPO, QMIX or VDN on CoopCity and evaluate deterministic policies.
 
 Examples::
 
     python3 -m coopcity.train --algo mappo --updates 300 --seed 0
     python3 -m coopcity.train --algo ippo --updates 300 --seed 0 --save-dir runs/ippo_s0
+    python3 -m coopcity.train --algo qmix --updates 300 --seed 0
+    python3 -m coopcity.train --algo vdn --updates 300 --seed 0
 
 The script writes ``checkpoint.pt``, ``metrics.json`` and ``learning_curve.png``
 to ``--save-dir`` (default ``runs/<algo>_seed<seed>``).
@@ -23,6 +25,27 @@ import numpy as np
 from .baselines import greedy_action, random_action
 from .env import CityConfig, NUM_ACTIONS, CoopCityEnv
 from .mappo import MAPPO, MAPPOConfig, RolloutBuffer
+from .qmix import QMIX, QMIXConfig, QMIXReplayBuffer
+
+
+def _env_pair(args: argparse.Namespace, seed: int) -> tuple[CityConfig, CityConfig]:
+    """Training and held-out evaluation configs, including research knobs."""
+    shaping = getattr(args, "shaping_coef", None)
+    if getattr(args, "no_shaping", False):
+        shaping = 0.0
+    if shaping is None:
+        shaping = CityConfig.shaping_coef
+    extra = {
+        "shaping_coef": float(shaping),
+        "capacity": int(getattr(args, "capacity", CityConfig.capacity)),
+        "shop_demand_min": int(
+            getattr(args, "shop_demand_min", CityConfig.shop_demand_min)
+        ),
+        "shop_demand_max": int(
+            getattr(args, "shop_demand_max", CityConfig.shop_demand_max)
+        ),
+    }
+    return CityConfig(seed=seed, **extra), CityConfig(seed=1000, **extra)
 
 
 def _aggregate(results: list[dict]) -> dict[str, float]:
@@ -31,15 +54,45 @@ def _aggregate(results: list[dict]) -> dict[str, float]:
         return float(values.mean()), float(values.std())
 
     out: dict[str, float] = {}
-    for key in ("return", "delivered_fraction", "success", "steps"):
+    for key in (
+        "return",
+        "delivered_fraction",
+        "success",
+        "steps",
+        "blocked_moves",
+        "invalid_actions",
+        "redundant_shop_visits",
+        "delivery_imbalance",
+    ):
         mean, std = stat(key)
         out[f"{key}_mean"] = mean
         out[f"{key}_std"] = std
     return out
 
 
+def _episode_eval_record(total: float, info: dict) -> dict[str, float]:
+    """Shared per-episode evaluation record, including coordination metrics."""
+    deliveries = np.asarray(
+        info.get("episode_delivered_by_agent", []), dtype=np.float64
+    )
+    imbalance = (
+        float(deliveries.max() - deliveries.min()) if deliveries.size else 0.0
+    )
+    return {
+        "return": total,
+        "delivered_fraction": 1.0
+        - info["remaining_demand"] / max(info["initial_demand"], 1),
+        "success": float(info["success"]),
+        "steps": float(info["step"]),
+        "blocked_moves": float(info.get("blocked_moves", 0)),
+        "invalid_actions": float(info.get("invalid_actions", 0)),
+        "redundant_shop_visits": float(info.get("episode_redundant_shop_visits", 0)),
+        "delivery_imbalance": imbalance,
+    }
+
+
 def evaluate_agent(
-    agent: MAPPO, env: CoopCityEnv, episodes: int, seed_base: int = 1000
+    agent, env: CoopCityEnv, episodes: int, seed_base: int = 1000
 ) -> dict[str, float]:
     """Deterministic (argmax) evaluation on held-out environment seeds."""
     results = []
@@ -53,15 +106,7 @@ def evaluate_agent(
             obs, state, rewards, dones, info = env.step(actions)
             total += float(rewards[0])
             done = bool(dones[0])
-        results.append(
-            {
-                "return": total,
-                "delivered_fraction": 1.0
-                - info["remaining_demand"] / max(info["initial_demand"], 1),
-                "success": float(info["success"]),
-                "steps": float(info["step"]),
-            }
-        )
+        results.append(_episode_eval_record(total, info))
     return _aggregate(results)
 
 
@@ -80,15 +125,7 @@ def evaluate_policy(
             obs, state, rewards, dones, info = env.step(actions)
             total += float(rewards[0])
             done = bool(dones[0])
-        results.append(
-            {
-                "return": total,
-                "delivered_fraction": 1.0
-                - info["remaining_demand"] / max(info["initial_demand"], 1),
-                "success": float(info["success"]),
-                "steps": float(info["step"]),
-            }
-        )
+        results.append(_episode_eval_record(total, info))
     return _aggregate(results)
 
 
@@ -141,17 +178,18 @@ def _plot(metrics: dict, path: Path) -> None:
 
 
 def train(args: argparse.Namespace) -> dict:
+    if getattr(args, "algo", "mappo") in ("qmix", "vdn"):
+        return _train_value_based(args)
+
     seed = int(args.seed)
     np.random.seed(seed)
     import torch
 
     torch.manual_seed(seed)
 
-    env_cfg = CityConfig(
-        seed=seed,
-        shaping_coef=0.0 if args.no_shaping else CityConfig.shaping_coef,
-    )
+    env_cfg, eval_cfg = _env_pair(args, seed)
     env = CoopCityEnv(env_cfg)
+    lr = float(args.lr) if getattr(args, "lr", None) is not None else 3e-4
     cfg = MAPPOConfig(
         num_agents=env.num_agents,
         obs_dim=env.obs_dim,
@@ -162,7 +200,7 @@ def train(args: argparse.Namespace) -> dict:
         gae_lambda=args.gae_lambda,
         clip_coef=args.clip_coef,
         ent_coef=args.ent_coef,
-        lr=args.lr,
+        lr=lr,
         rollout_steps=args.rollout_steps,
         ppo_epochs=args.ppo_epochs,
         minibatch_size=args.minibatch_size,
@@ -178,7 +216,7 @@ def train(args: argparse.Namespace) -> dict:
         else Path("runs") / f"{args.algo}_seed{seed}"
     )
     save_dir.mkdir(parents=True, exist_ok=True)
-    eval_env = CoopCityEnv(CityConfig(seed=1000, shaping_coef=env_cfg.shaping_coef))
+    eval_env = CoopCityEnv(eval_cfg)
 
     episode_returns: list[float] = []
     episode_delivered: list[float] = []
@@ -262,21 +300,200 @@ def train(args: argparse.Namespace) -> dict:
     return metrics
 
 
+def _train_value_based(args: argparse.Namespace) -> dict:
+    """Off-policy QMIX / VDN training loop with the same logging contract."""
+    algo = args.algo
+    seed = int(args.seed)
+    np.random.seed(seed)
+    import torch
+
+    torch.manual_seed(seed)
+
+    updates = int(args.updates)
+    rollout_steps = int(getattr(args, "rollout_steps", 256))
+    hidden = int(getattr(args, "hidden", 128))
+    lr = float(args.lr) if getattr(args, "lr", None) is not None else 1e-4
+    gamma = float(getattr(args, "gamma", 0.99))
+    device = getattr(args, "device", "cpu")
+    eval_every = int(getattr(args, "eval_every", 50))
+    eval_episodes = int(getattr(args, "eval_episodes", 20))
+
+    env_cfg, eval_cfg = _env_pair(args, seed)
+    env = CoopCityEnv(env_cfg)
+    eval_env = CoopCityEnv(eval_cfg)
+    cfg = QMIXConfig(
+        num_agents=env.num_agents,
+        obs_dim=env.obs_dim,
+        state_dim=env.state_dim,
+        n_actions=NUM_ACTIONS,
+        hidden=hidden,
+        mixer_hidden=int(getattr(args, "mixer_hidden", 64)),
+        gamma=gamma,
+        lr=lr,
+        batch_size=int(getattr(args, "batch_size", 64)),
+        buffer_capacity=int(getattr(args, "buffer_capacity", 50_000)),
+        warmup_steps=int(getattr(args, "warmup_steps", 2_000)),
+        train_every=max(1, int(getattr(args, "train_every", 4))),
+        target_update_interval=int(
+            getattr(args, "target_update_interval", 200)
+        ),
+        epsilon_start=float(getattr(args, "epsilon_start", 1.0)),
+        epsilon_end=float(getattr(args, "epsilon_end", 0.05)),
+        epsilon_anneal_steps=int(
+            getattr(args, "epsilon_anneal_steps", 50_000)
+        ),
+        vdn=(algo == "vdn"),
+    )
+    agent = QMIX(cfg, device=device)
+    buffer = QMIXReplayBuffer(
+        cfg.buffer_capacity, cfg.num_agents, cfg.obs_dim, cfg.state_dim
+    )
+
+    save_dir = (
+        Path(args.save_dir)
+        if args.save_dir
+        else Path("runs") / f"{algo}_seed{seed}"
+    )
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    episode_returns: list[float] = []
+    episode_delivered: list[float] = []
+    episode_steps: list[float] = []
+    eval_history: list[dict] = []
+    update_history: list[dict] = []
+
+    obs, state = env.reset(seed=seed)
+    episode_return = 0.0
+    total_steps = 0
+    start_time = time.time()
+
+    for update in range(1, updates + 1):
+        td_losses: list[float] = []
+        mean_qs: list[float] = []
+        for _ in range(rollout_steps):
+            agent.epsilon = agent.epsilon_at(total_steps)
+            actions, _, _ = agent.act(obs, state)
+            next_obs, next_state, rewards, dones, info = env.step(actions)
+            done = bool(dones[0])
+            buffer.add(
+                obs,
+                state,
+                actions,
+                float(rewards[0]),
+                next_obs,
+                next_state,
+                float(done),
+            )
+            total_steps += 1
+            episode_return += float(rewards[0])
+            obs, state = next_obs, next_state
+            if done:
+                episode_returns.append(episode_return)
+                episode_delivered.append(
+                    1.0 - info["remaining_demand"] / max(info["initial_demand"], 1)
+                )
+                episode_steps.append(float(info["step"]))
+                episode_return = 0.0
+                obs, state = env.reset()
+            if (
+                len(buffer) >= cfg.batch_size
+                and total_steps > cfg.warmup_steps
+                and total_steps % cfg.train_every == 0
+            ):
+                stats = agent.update(buffer.sample(cfg.batch_size))
+                td_losses.append(stats["td_loss"])
+                mean_qs.append(stats["mean_q"])
+
+        recent = episode_returns[-20:]
+        record = {
+            "update": update,
+            "train_return_last20": float(np.mean(recent)) if recent else 0.0,
+            "train_episodes": len(episode_returns),
+            "td_loss": float(np.mean(td_losses)) if td_losses else 0.0,
+            "mean_q": float(np.mean(mean_qs)) if mean_qs else 0.0,
+            "epsilon": float(agent.epsilon),
+            "env_steps": total_steps,
+            "grad_steps": agent.grad_steps,
+        }
+        update_history.append(record)
+
+        if eval_every > 0 and (update % eval_every == 0 or update == updates):
+            evaluation = evaluate_agent(
+                agent, eval_env, eval_episodes, seed_base=1000
+            )
+            eval_history.append({"update": update, **evaluation})
+            print(
+                f"[{algo} seed{seed}] update {update}/{updates} "
+                f"train={record['train_return_last20']:.2f} "
+                f"eval_return={evaluation['return_mean']:.2f} "
+                f"delivered={evaluation['delivered_fraction_mean']:.2%} "
+                f"success={evaluation['success_mean']:.0%} "
+                f"eps={record['epsilon']:.2f}",
+                flush=True,
+            )
+        elif update == 1 or update % max(1, updates // 5) == 0:
+            print(
+                f"[{algo} seed{seed}] update {update}/{updates} "
+                f"train={record['train_return_last20']:.2f} "
+                f"eps={record['epsilon']:.2f}",
+                flush=True,
+            )
+
+    wall_time = time.time() - start_time
+    agent.save(save_dir / "checkpoint.pt")
+    metrics = {
+        "algo": algo,
+        "seed": seed,
+        "config": asdict(cfg),
+        "env_config": asdict(env_cfg),
+        "wall_time_sec": wall_time,
+        "grad_steps": agent.grad_steps,
+        "episode_returns": episode_returns,
+        "episode_delivered_fraction": episode_delivered,
+        "episode_steps": episode_steps,
+        "update_history": update_history,
+        "eval_history": eval_history,
+        "final_eval": eval_history[-1] if eval_history else None,
+    }
+    with open(save_dir / "metrics.json", "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+    if not getattr(args, "no_plot", False):
+        _plot(metrics, save_dir / "learning_curve.png")
+    print(f"Saved to {save_dir} in {wall_time:.1f}s", flush=True)
+    return metrics
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--algo", choices=["mappo", "ippo"], default="mappo")
+    p.add_argument(
+        "--algo", choices=["mappo", "ippo", "qmix", "vdn"], default="mappo"
+    )
     p.add_argument("--updates", type=int, default=300)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--minibatch-size", type=int, default=256)
     p.add_argument("--hidden", type=int, default=128)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr", type=float, default=None)
     p.add_argument("--gamma", type=float, default=0.99)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--share-actor", action="store_true")
     p.add_argument("--no-shaping", action="store_true")
+    p.add_argument("--shaping-coef", type=float, default=None)
+    p.add_argument("--capacity", type=int, default=CityConfig.capacity)
+    p.add_argument("--shop-demand-min", type=int, default=CityConfig.shop_demand_min)
+    p.add_argument("--shop-demand-max", type=int, default=CityConfig.shop_demand_max)
+    # QMIX/VDN options.
+    p.add_argument("--mixer-hidden", type=int, default=64)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--buffer-capacity", type=int, default=50_000)
+    p.add_argument("--warmup-steps", type=int, default=2_000)
+    p.add_argument("--train-every", type=int, default=4)
+    p.add_argument("--target-update-interval", type=int, default=200)
+    p.add_argument("--epsilon-start", type=float, default=1.0)
+    p.add_argument("--epsilon-end", type=float, default=0.05)
+    p.add_argument("--epsilon-anneal-steps", type=int, default=50_000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--eval-episodes", type=int, default=20)

@@ -3,8 +3,8 @@
 ## Status
 
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
-  and reservation greedy), MAPPO/IPPO, 26 tests, 5-seed benchmark with 95%
-  confidence intervals and plots.
+  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry, 37
+  tests, 5-seed benchmarks with 95% confidence intervals and plots.
 - **M1 — Unity scene and manual play (implemented, needs first Unity open).**
   Procedural scene builder, ML-Agents agents, group rewards, HUD, YAML config.
 - **M2 — Unity ML-Agents training smoke test.** Run `mlagents-learn` for
@@ -18,9 +18,10 @@
 - **M4 — Richer city/manufacturing.** Multi-step production (parts → assembly
   → goods), warehouses as intermediate storage, multiple goods types,
   heterogeneous truck capacities/speeds, dynamic demand arrivals.
-- **M5 — More algorithms.** QMIX/VDN on the discrete twin; HAPPO for
-  heterogeneous fleets; MA-POCA in Unity (built into ML-Agents); continuous
-  steering controllers for MADDPG/MATD3.
+- **M5 — More algorithms (partially done).** QMIX/VDN on the discrete twin are
+  implemented with a normalised monotonic mixer, replay buffer and 5-seed
+  benchmark. HAPPO for heterogeneous fleets, MA-POCA in Unity (built into
+  ML-Agents) and continuous steering controllers for MADDPG/MATD3 remain.
 - **M6 — Hierarchical coordination.** A dispatcher assigns shops to trucks
   while low-level policies navigate; compare against flat MAPPO and greedy
   dispatch.
@@ -35,14 +36,21 @@
    above greedy's and below reservation greedy's, but overlaps IPPO's because
    of one weak IPPO seed. Extending to 10+ seeds and plotting per-seed
    distributions is the natural next step when new maps or budgets are added.
-2. **Ablate shaping.** Compare shaping coefficients `0.0`, `0.01`, `0.03`, and
-   `0.05` with and without the context flags. The qualitative finding so far is
-   that too-weak shaping makes "stay" a local optimum for PPO.
-3. **Capacity/demand sweep.** Capacity `{1, 2, 3}` × demand `{1–2, 1–3, 1–5}`
-   to find where coordination pressure makes the centralised critic matter.
-4. **Coordination metric.** Besides total return and success, measure
-   redundant trips (two trucks visiting the same empty shop), blocked moves per
-   episode, and delivery imbalance across trucks.
+2. **Ablate shaping (knobs in place).** Compare shaping coefficients `0.0`,
+   `0.01`, `0.03`, and `0.05` with and without the context flags. The
+   qualitative finding so far is that too-weak shaping makes "stay" a local
+   optimum for PPO. `coopcity.train` accepts `--shaping-coef` and
+   `--no-shaping`; the full sweep is still to run.
+3. **Capacity/demand sweep (knobs in place).** Capacity `{1, 2, 3}` × demand
+   `{1–2, 1–3, 1–5}` to find where coordination pressure makes the centralised
+   critic matter. `coopcity.train` accepts `--capacity`, `--shop-demand-min`
+   and `--shop-demand-max`; the sweep itself is still to run.
+4. **Coordination metric (done).** The Python twin tracks per-agent deliveries,
+   blocked moves, invalid actions and redundant shop visits (moving onto a shop
+   whose demand is already zero); evaluation aggregates these plus delivery
+   imbalance (max − min crates delivered across trucks) with 95% CIs in
+   `benchmarks/RESULTS.md` and `python_coordination.png`. These are read-only
+   telemetry and do not change dynamics or reward.
 5. **Greedy baseline improvement (done).** `reservation_greedy_action` adds
    shop-demand/factory reservations, priority move planning and corridor
    yielding to the simple greedy rule. It reaches 100% delivery and success
@@ -55,7 +63,7 @@
 
 **One-line summary:** Built a Unity ML-Agents cooperative city-logistics
 simulation and a matching Python digital twin for reproducible multi-agent RL
-research, including from-scratch MAPPO/IPPO training, tests and multi-seed
+research, including from-scratch MAPPO/IPPO, QMIX/VDN, tests and multi-seed
 benchmarks.
 
 Talking points:
@@ -69,10 +77,12 @@ Talking points:
   rewards, discrete action branches, heuristic fallback for manual play, HUD
   and standalone build path for `mlagents-learn`.
 - **RL implementation:** categorical MAPPO with centralised critic, GAE, PPO
-  clipping, advantage normalisation; IPPO baseline; deterministic evaluation on
-  held-out seeds; diagnosed the "policy collapses to staying" local optimum and
-  fixed it with context features, pickup reward and target-set shaping.
-- **Rigor:** 26 unit tests (including static Unity↔Python spec parity checks),
+  clipping, advantage normalisation; IPPO and off-policy QMIX/VDN baselines with
+  a normalised monotonic mixer, replay buffer and target networks; deterministic
+  evaluation on held-out seeds; diagnosed the "policy collapses to staying"
+  local optimum and fixed it with context features, pickup reward and
+  target-set shaping.
+- **Rigor:** 37 unit tests (including static Unity↔Python spec parity checks),
   fixed seeds, separated training/evaluation seeds, 5-seed benchmarks with
   95% confidence intervals, baselines (random, greedy and centralised
   reservation greedy), limitations and reproduction commands documented in the

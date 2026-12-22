@@ -163,7 +163,8 @@ were produced after this fix.
 | `env.py` | `CityConfig`, `CoopCityEnv`, map parsing, dynamics, rewards, ASCII render |
 | `baselines.py` | random policy, nearest-target greedy heuristic, and centralised reservation-greedy planner |
 | `mappo.py` | compact PyTorch MAPPO/IPPO: categorical actors, critic(s), categorical PPO, GAE |
-| `train.py` | training loop, deterministic evaluation, checkpointing, plots |
+| `qmix.py` | compact PyTorch QMIX/VDN: per-agent Q-networks, monotonic mixer, replay buffer, target networks |
+| `train.py` | PPO and value-based training loops, deterministic evaluation, checkpointing, plots |
 
 API:
 
@@ -176,7 +177,14 @@ obs, state, rewards, dones, info = env.step(actions)
 ```
 
 `info` contains `step`, `delivered`, `blocked`, `invalid`, `remaining_demand`,
-`initial_demand`, `success`, `agent_positions`, `cargo` and `demand`.
+`initial_demand`, `success`, `agent_positions`, `cargo` and `demand`, plus
+episode-level coordination telemetry: per-step `redundant_shop_visits` and
+`delivered_by_agent`, and cumulative `blocked_moves`, `invalid_actions`,
+`episode_redundant_shop_visits` and `episode_delivered_by_agent`. A redundant
+visit is a movement that ends on a shop with zero remaining demand before
+interactions resolve; evaluation reports blocked moves, redundant visits and
+delivery imbalance (max minus min crates delivered across trucks). These
+telemetry fields do not alter dynamics or the Unity parity contract.
 
 ### MAPPO / IPPO trainer
 
@@ -190,6 +198,23 @@ obs, state, rewards, dones, info = env.step(actions)
   `ent_coef=0.01`, 4 epochs, minibatch 256, rollout 256 steps, `lr=3e-4`,
   gradient norm clip `0.5`.
 - Evaluation uses argmax actions (deterministic) on held-out reset seeds.
+
+### QMIX / VDN trainer
+
+- Per-agent Q-networks: `35 → 128 → 128 → 6` with ReLU activations and
+  orthogonal initialization; `--algo vdn` uses an additive mixer
+  `Q_tot = Σ_i Q_i`, `--algo qmix` uses a state-conditioned monotonic
+  hyper-network mixer.
+- QMIX mixing weights are positive and normalised by softmax (over agents in
+  the first layer, over mixer units in the second), preserving
+  `∂Q_tot/∂Q_i ≥ 0` while bounding `Q_tot` to the scale of agent utilities.
+  Unnormalised `abs` weights diverged on this task during pilots.
+- Off-policy training: circular replay buffer (50k), batch 64, double-Q targets,
+  hard target syncs every 200 gradient steps, linear epsilon anneal 1.0 → 0.05
+  over 50k environment steps, one gradient step every 4 env steps after a 2k
+  warmup, Adam `lr=1e-4`, gradient norm clip 10.
+- Shared evaluation and checkpointing path with MAPPO: public `act(obs, state,
+  deterministic)` and `QMIX.from_checkpoint(...)`.
 
 ## 7. Unity project (`unity/CoopCity/`)
 
