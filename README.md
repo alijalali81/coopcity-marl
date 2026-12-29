@@ -91,7 +91,8 @@ gap:
 - **Research discipline:** an explicit observation/action/reward contract,
   deterministic seeding, a fast reference twin, baselines (random, greedy and a
   centralised reservation heuristic), held-out deterministic evaluation,
-  committed multi-seed results with 95% confidence intervals and tests.
+  committed 10-seed results with t and bootstrap confidence intervals, IQM,
+  performance profiles and tests.
 - **Extensible design:** discrete actions support both PPO variants and
   value-factorisation baselines (QMIX/VDN); heterogeneous factories/trucks,
   warehouses, continuous steering and visual sensors are on the roadmap.
@@ -133,16 +134,21 @@ talking points).
   and target networks.
 - `train.py`: training and evaluation loop for MAPPO, IPPO, QMIX and VDN with
   deterministic held-out evaluation, logging, checkpoints and learning curves.
+- `stats.py`: dependency-free robust evaluation statistics — interquartile mean
+  (IQM), percentile bootstrap CIs, probability of improvement, pairwise
+  bootstrap differences, single-task performance profiles and
+  steps-to-threshold sample efficiency.
 - `scripts/run_benchmarks.py`: evaluates baselines and trained checkpoints,
-  writes JSON/markdown/plots, including coordination metrics and 95% CIs.
-- `tests/`: unit tests (environment, MAPPO/IPPO, QMIX/VDN, Python↔Unity spec
-  parity).
+  writes JSON/markdown/plots, including coordination metrics, 95% t and
+  bootstrap CIs, per-seed distributions and compute-matched comparisons.
+- `tests/`: unit tests (environment, MAPPO/IPPO, QMIX/VDN, statistics and
+  benchmark reporting, Python↔Unity spec parity).
 
 **Committed research artifacts**
 
 - `benchmarks/RESULTS.md`, `benchmarks/python_results.json`,
   `benchmarks/python_learning_curves.png`, `benchmarks/python_eval_summary.png`,
-  `benchmarks/python_coordination.png`.
+  `benchmarks/python_coordination.png`, `benchmarks/python_reliability.png`.
 
 ## Repository layout
 
@@ -157,6 +163,7 @@ talking points).
 │   ├── baselines.py               # random, greedy and reservation-greedy policies
 │   ├── mappo.py                   # MAPPO/IPPO implementation
 │   ├── qmix.py                    # QMIX/VDN implementation
+│   ├── stats.py                   # IQM, bootstrap CIs, profiles, thresholds
 │   └── train.py                   # training + evaluation CLI
 ├── scripts/
 │   ├── run_benchmarks.py          # evaluate baselines/checkpoints, write results
@@ -166,6 +173,8 @@ talking points).
 │   ├── test_env.py                # environment, rewards, collisions, baselines
 │   ├── test_mappo.py              # GAE, MAPPO/IPPO, checkpoint, training smoke
 │   ├── test_qmix.py               # QMIX/VDN mixer, buffer, update, trainer smoke
+│   ├── test_stats.py              # IQM, bootstrap CIs, profiles, thresholds
+│   ├── test_benchmarks.py         # reporting: reliability, compute, markdown
 │   └── test_parity.py             # Unity C# constants/config vs Python twin
 ├── config/
 │   └── coopcity_ppo.yaml          # Unity ML-Agents PPO config
@@ -196,7 +205,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (37 tests, ~2 s on CPU).
+# Run the test suite (55 tests, ~3 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -454,89 +463,108 @@ digital twin.
 
 - Algorithms: MAPPO and IPPO (on-policy PPO) plus QMIX and VDN (off-policy
   value factorisation with a replay buffer and target networks).
-- Seeds: `0, 1, 2, 3, 4`; 1,500 outer updates × 256 rollout steps = **384,000
-  environment steps per seed** (each environment step includes 3 agent
-  actions). PPO takes one update per outer step; QMIX/VDN take up to 64
-  gradient steps per outer step after warmup. Hidden size 128, CPU.
+- Seeds: `0..9` (10 seeds); 1,500 outer updates × 256 rollout steps =
+  **384,000 environment steps per seed** (3.84M across all seeds; each
+  environment step includes 3 agent actions). PPO takes one update per outer
+  step; QMIX/VDN take up to 64 gradient steps per outer step after warmup.
+  Hidden size 128, CPU.
 - Monitoring during training used `--eval-every 100 --eval-episodes 20`; final
   benchmark re-evaluation uses 50 episodes.
 - Baselines: random, greedy and reservation greedy evaluated on the same 50
   reset seeds.
-- Std for learned policies is across the 5 training seeds; std for baselines is
-  across the 50 evaluation episodes. **95% confidence intervals** are two-sided
-  Student-t intervals (across seeds for learned policies, across episodes for
-  baselines) and are tabulated in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
-- Checkpoints, TensorBoard-style logs and `runs/` are git-ignored (training is
-  CPU-only and deterministic per seed). Re-run `bash scripts/run_all.sh` to
-  regenerate the checkpoints and rebuild the committed files under
-  `benchmarks/`.
+- Std for learned policies is across the 10 training seeds; std for baselines
+  is across the 50 evaluation episodes. The report gives two-sided Student-t
+  intervals plus percentile bootstrap 95% CIs (10,000 resamples), IQM,
+  median/IQR, min–max, pairwise seed-level comparisons, single-task performance
+  profiles and a compute-matched comparison; all tables are in
+  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+- Checkpoints, logs and `runs/` are git-ignored (training is CPU-only and
+  deterministic per seed). Re-run `bash scripts/run_all.sh` to regenerate the
+  checkpoints and rebuild the committed files under `benchmarks/`.
 
 | Policy | Eval return | Demand delivered | Success rate | Mean steps |
 |---|---:|---:|---:|---:|
 | Random policy | −4.67 ± 0.74 | 1.6% ± 5.1% | 0.0% ± 0.0% | 120.0 ± 0.0 |
 | Greedy heuristic (not learned) | 10.58 ± 2.86 | 85.7% ± 16.3% | 46.0% ± 49.8% | 98.9 ± 28.5 |
 | Reservation greedy (not learned, centralised) | 14.03 ± 2.19 | 100.0% ± 0.0% | 100.0% ± 0.0% | 57.7 ± 13.2 |
-| MAPPO (learned, 5 seeds) | 12.64 ± 0.21 | 99.8% ± 0.3% | 99.6% ± 0.8% | 50.3 ± 2.1 |
-| IPPO (learned, 5 seeds) | 11.38 ± 1.60 | 96.7% ± 6.6% | 90.8% ± 18.4% | 68.9 ± 22.8 |
-| **QMIX** (learned, 5 seeds) | **12.95 ± 0.28** | **99.7% ± 0.5%** | **98.4% ± 2.3%** | **48.2 ± 5.0** |
-| VDN (learned, 5 seeds) | 12.78 ± 0.11 | 100.0% ± 0.1% | 99.6% ± 0.8% | 48.4 ± 1.5 |
+| MAPPO (learned, 10 seeds) | 11.97 ± 1.94 | 97.9% ± 5.5% | 92.4% ± 18.4% | 54.1 ± 16.0 |
+| IPPO (learned, 10 seeds) | 11.74 ± 1.38 | 97.0% ± 5.2% | 93.8% ± 13.7% | 68.5 ± 22.1 |
+| **QMIX** (learned, 10 seeds) | **13.06 ± 0.24** | **99.8% ± 0.4%** | **99.2% ± 1.8%** | **45.9 ± 4.3** |
+| VDN (learned, 10 seeds) | 12.58 ± 0.43 | 99.6% ± 0.5% | 97.4% ± 3.7% | 50.7 ± 4.3 |
 
-Return 95% confidence intervals: MAPPO `[12.35, 12.93]`, IPPO `[9.16, 13.61]`,
-QMIX `[12.55, 13.34]`, VDN `[12.62, 12.94]`, reservation greedy
-`[13.40, 14.66]`, greedy `[9.76, 11.40]`, random `[−4.88, −4.45]`.
+Return 95% Student-t confidence intervals: MAPPO `[10.51, 13.44]`, IPPO
+`[10.70, 12.78]`, QMIX `[12.87, 13.24]`, VDN `[12.25, 12.91]`, reservation
+greedy `[13.40, 14.66]`, greedy `[9.76, 11.40]`, random `[−4.88, −4.45]`.
+Robust summaries tell a clearer story than the raw mean: IQM (with 95%
+bootstrap CI) is QMIX `13.09 [13.04, 13.21]`, VDN `12.75 [12.15, 12.90]`,
+MAPPO `12.64 [12.18, 12.84]`, IPPO `12.18 [10.84, 12.81]`, reservation greedy
+`14.00 [13.31, 14.72]`, greedy `11.40 [10.18, 11.98]`.
 
 **Reading the results**
 
-- All four learned methods beat random and the plain greedy heuristic on mean
-  return and success (returns 11.4–13.0 vs 10.6; success 90.8–99.6% vs 46.0%).
-  QMIX and VDN have the highest point estimates (`12.95` and `12.78`) and the
-  shortest episodes (`48.2` and `48.4` steps), but their 95% return intervals
-  overlap MAPPO's `[12.35, 12.93]` and each other, so five seeds do not rank
-  PPO against value factorisation. IPPO's wider interval `[9.16, 13.61]`
-  overlaps greedy's because of one weak seed. The simple greedy heuristic still
-  deadlocks head-on on over half the layouts.
-- The **reservation-greedy planner** is the strongest policy on this map:
-  100% demand delivered and 100% success on all 50 evaluation seeds, and its
-  95% return interval `[13.40, 14.66]` sits above every learned interval
-  (QMIX upper bound `13.34`, VDN `12.94`, MAPPO `12.93`). QMIX, VDN and MAPPO
-  are faster (48.2, 48.4 and 50.3 steps vs 57.7), and the learned policies are
-  decentralised actors while reservation greedy is a centralised planner with
-  global state. This is the main honest caveat for the learned-vs-heuristic
-  comparison: on a small, static, fully observed grid, good reservation logic
-  goes a long way.
-- Value factorisation is competitive without reward shaping of the mixer:
-  QMIX per-seed returns are `13.03, 13.07, 13.12, 12.38, 13.13` (seed 3 has
-  94% success and pulls mean success down to 98.4%), and VDN's are `12.86,
-  12.84, 12.71, 12.91, 12.59` with 99.6% success (one missed completion across
-  250 evaluation episodes). Both reduce delivery imbalance across trucks
-  compared with MAPPO/IPPO (see the coordination metrics below and in
-  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)).
-- MAPPO has a higher mean and much lower seed variance than IPPO. Per-seed
-  returns are `12.35, 12.86, 12.90, 12.55, 12.54` for MAPPO versus `12.70,
-  8.35, 12.29, 11.17, 12.40` for IPPO. The 95% return intervals overlap
-  (`[12.35, 12.93]` vs `[9.16, 13.61]`) because IPPO seed 1 reaches only 54%
-  full-success episodes; the other four IPPO seeds reach 100% success with
-  returns from 11.17 to 12.70. With five seeds this is a provisional comparison,
-  not a broad ranking of the algorithms.
+- **QMIX is the strongest learned policy across 10 seeds.** It has the highest
+  mean return (`13.06`) and IQM (`13.09`), 99.2% success, and the shortest
+  episodes (`45.9` steps). Its pairwise bootstrap difference vs MAPPO is
+  `+1.08` mean (`95% CI [0.28, 2.45]`; `P(QMIX > MAPPO) = 0.93`) and `+0.44`
+  IQM (`[0.23, 0.93]`); vs IPPO it is `+1.32` mean (`[0.56, 2.27]`,
+  `P(QMIX > IPPO) = 0.95`) and `+0.91` IQM (`[0.27, 2.25]`). It also beats VDN
+  by `+0.48` mean (`[0.18, 0.79]`) and `+0.34` IQM (`[0.17, 0.94]`). Per-seed
+  QMIX returns are `13.03, 13.07, 13.12, 12.38, 13.13, 13.08, 13.34, 13.28,
+  13.08, 13.05`: all ten seeds reach at least 12.38 with success ≥94%.
+- **The centralised critic does not separate MAPPO from IPPO at 10 seeds.**
+  MAPPO's mean (`11.97 ± 1.94`) is dragged down by one seed (`seed 8`: return
+  `6.21`, 38% success); its median and IQM are `12.64`. IPPO (`11.74 ± 1.38`)
+  has two weaker seeds (`seed 1`: `8.35`, 54% success; `seed 5`: `10.50`, 90%)
+  and a median of `12.35` (IQM `12.18`). The pairwise difference is `+0.23`
+  mean (`95% CI [−1.35, +1.56]`, `P(MAPPO > IPPO) = 0.61`) and `+0.47` IQM
+  (`[−0.41, +1.76]`). Both still beat random and the plain greedy heuristic on
+  mean return and success (`92.4%` and `93.8%` vs `46.0%`), but seed
+  sensitivity is the dominant remaining failure mode for PPO here.
+- **Reservation greedy still wins on return and completion.** The centralised
+  planner delivers 100% of demand with 100% success on all 50 evaluation seeds
+  (return `14.03`, IQM `14.00`), above QMIX's return CI `[12.87, 13.24]`.
+  QMIX is faster per episode (`45.9` vs `57.7` steps) and uses per-agent
+  decentralised actors, while reservation greedy uses hand-coded global state
+  and reservations. On a small, static, fully observed grid, strong classical
+  planning is still a hard baseline.
+- **Value factorisation is much cheaper in environment steps, not wall-clock.**
+  All policies train for 384,000 environment steps per seed, but QMIX reaches
+  eval return ≥12 in a median 179.2k steps (10/10 seeds) vs MAPPO 281.6k
+  (9/10), VDN 256.0k (8/10) and IPPO 307.2k (6/10). QMIX also has the best mean
+  evaluation return over training (`9.53` vs `6.98` for VDN and `4.45`/`4.50`
+  for PPO). That sample efficiency costs wall-clock: QMIX takes `739.7 ± 266.7`
+  s per seed (median `731.4`) vs `259.0 ± 22.3` s for MAPPO and `267.5 ± 58.6`
+  s for IPPO, with VDN noisy (`519.1 ± 236.9`, median `337.4`). QMIX uses
+  95,500 recorded gradient steps per seed vs 24,000 derived optimizer steps for
+  MAPPO and 36,000 for IPPO.
+- **VDN is solid but below QMIX.** Mean `12.58 ± 0.43`, IQM `12.75`, 97.4%
+  success; three seeds (5, 7, 9) have returns `11.95`, `11.79` and `12.13`
+  with 90–94% success. Its pairwise difference vs MAPPO is not resolved
+  (`MAPPO − VDN`: `−0.61` mean, `95% CI [−2.03, +0.27]`, `P(MAPPO > VDN) = 0.42`).
 - **Coordination costs** (per episode, held-out evaluation): the hand-coded
   policies make fewer blocked moves (reservation greedy `0.00`, greedy `0.80`)
-  than the learned policies (MAPPO `4.15`, QMIX `5.58`, VDN `7.12`, IPPO
-  `18.12`). Among learned policies, QMIX and VDN produce much more balanced
-  delivery across trucks (delivery imbalance `2.47` and `2.04` crates) than
-  MAPPO (`4.58`) or IPPO (`5.68`), close to reservation greedy (`0.88`), but
-  spend `1.06` and `2.21` invalid interactions and `4.70`/`3.84` redundant shop
-  visits per episode. MAPPO and IPPO make no invalid interactions.
-- Episodes end as soon as every shop is stocked, so mean steps is also an
-  efficiency measure: QMIX `48.2`, VDN `48.4`, MAPPO `50.3`, reservation greedy
-  `57.7`, IPPO `68.9`, greedy `98.9`, and random times out at `120`.
-- Per-seed learned results and all confidence intervals are in
-  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+  than the learned policies (QMIX `4.10`, VDN `11.97`, IPPO `13.24`, MAPPO
+  `18.45` — the last inflated by MAPPO's failing seed 8). QMIX and VDN produce
+  much more balanced delivery across trucks (delivery imbalance `2.37` and
+  `1.93` crates) than MAPPO (`4.02`) or IPPO (`5.71`), close to reservation
+  greedy (`0.88`), but spend `0.74` and `2.96` invalid interactions and `4.30`
+  and `3.88` redundant shop visits per episode. MAPPO and IPPO make no invalid
+  interactions, and QMIX has the lowest blocked-move count among learned
+  policies.
+- **Reliability reporting.** The 10-seed results also include bootstrap CIs,
+  IQM, per-seed distributions, a performance profile and a compute-matched
+  table in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md). With 10 seeds the
+  bootstrap intervals are still approximate, and a single poor seed remains
+  visible in the PPO spread; the strong QMIX-vs-PPO contrast is specific to
+  this map and reward design.
 
 ![Learning curves](benchmarks/python_learning_curves.png)
 
 ![Evaluation summary](benchmarks/python_eval_summary.png)
 
 ![Coordination metrics](benchmarks/python_coordination.png)
+
+![Reliability and bootstrap statistics](benchmarks/python_reliability.png)
 
 Full per-seed numbers and JSON: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md),
 [`benchmarks/python_results.json`](benchmarks/python_results.json).
@@ -611,7 +639,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **37 tests pass** (~2 s on CPU).
+Current status: **55 tests pass** (~3 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -628,6 +656,13 @@ Current status: **37 tests pass** (~2 s on CPU).
   sampling shapes, deterministic argmax, finite update loss/parameter changes
   and target sync, checkpoint round-trip, epsilon schedule, and end-to-end
   QMIX/VDN trainer smoke tests with coordination metrics.
+- `tests/test_stats.py` — IQM (central-half mean, outlier robustness, small
+  samples), deterministic bootstrap CIs for mean and IQM, pairwise bootstrap
+  differences, probability of improvement, performance profiles,
+  steps-to-threshold, summary fields and per-episode evaluation consistency.
+- `tests/test_benchmarks.py` — derived PPO optimizer-step counts, synthetic
+  10-seed reliability and compute blocks (bootstrap summaries, pairwise
+  matrices, threshold medians), and markdown report generation.
 - `tests/test_env.py` also covers coordination telemetry accounting (per-agent
   deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
@@ -675,23 +710,23 @@ Core references:
   required before treating Unity training as a result.
 - **Scope.** The default map is 12×12 with 3 trucks and 4 shops; it is designed
   as a clean testbed, not a realistic city economy.
-- **Statistical strength.** Five training seeds with 95% t-intervals separate
-  the learned policies from greedy on return (MAPPO `[12.35, 12.93]`, QMIX
-  `[12.55, 13.34]`, VDN `[12.62, 12.94]` vs greedy `[9.76, 11.40]`), but
-  MAPPO, QMIX and VDN intervals overlap each other, and IPPO's `[9.16, 13.61]`
-  overlaps all of them and greedy because one seed reaches 54% success.
-  Reservation greedy's `[13.40, 14.66]` sits above all four learned intervals.
-  Extend to 10+ seeds, more maps and capacity/demand sweeps before treating
-  algorithm rankings as robust.
+- **Statistical strength.** Ten seeds with t and bootstrap intervals separate
+  QMIX from MAPPO/IPPO/VDN on both mean and IQM (e.g. `QMIX − MAPPO` mean
+  `+1.08`, 95% bootstrap CI `[0.28, 2.45]`), but MAPPO and IPPO are not
+  separated (`+0.23`, CI `[−1.35, +1.56]`), and each PPO method has one or two
+  weak seeds (MAPPO seed 8 `6.21`; IPPO seeds 1 `8.35` and 5 `10.50`). These
+  rankings are still specific to one fixed map, reward and budget; run the
+  shaping, capacity/demand and map/agent scaling sweeps before treating them as
+  general.
 - **Strong centralised heuristic.** All four learned policies beat the simple
   greedy heuristic on mean return and success, but the reservation-aware planner
-  reaches 100% success on all 50 evaluation seeds — slightly above MAPPO
-  (99.6%), QMIX (98.4%) and VDN (99.6%) — while using global state and
-  hand-coded coordination. The learned policies are faster (QMIX 48.2, VDN
-  48.4 and MAPPO 50.3 steps vs 57.7) and execute decentrally with per-agent
-  actors. Testing the learned policies against the reservation heuristic on
-  larger, partially observed and heterogeneous maps is the right next
-  comparison.
+  reaches 100% success on all 50 evaluation seeds and a higher return (`14.03`,
+  t-CI `[13.40, 14.66]`) than QMIX (`13.06`, `[12.87, 13.24]`), the best learned
+  policy — while using global state and hand-coded coordination. The learned
+  policies are faster (QMIX 45.9, VDN 50.7 and MAPPO 54.1 steps vs 57.7) and
+  execute decentrally with per-agent actors. Testing the learned policies
+  against the reservation heuristic on larger, partially observed and
+  heterogeneous maps is the right next comparison.
 - **Discrete actions only.** Continuous steering and MADDPG/MATD3-style
   control are future work; discrete actions keep the first milestone small and
   support PPO and value-factorisation (QMIX/VDN) baselines.
@@ -722,9 +757,9 @@ and likely interview questions. A concise description you can adapt:
 > with GAE, PPO clipping, replay and monotonic value mixing; diagnosed and fixed
 > a policy-collapse local optimum through observation/reward design; added
 > coordination telemetry (blocked moves, redundant shop visits, delivery
-> imbalance); and built a reproducible 5-seed benchmark with 95% confidence
-> intervals, random/greedy/reservation-greedy baselines, 37 unit tests and
-> plots.
+> imbalance); and built a reproducible 10-seed benchmark with t and bootstrap
+> confidence intervals, IQM, performance profiles, compute-matched comparisons,
+> random/greedy/reservation-greedy baselines, 55 unit tests and plots.
 
 ## License
 

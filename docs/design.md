@@ -165,6 +165,7 @@ were produced after this fix.
 | `mappo.py` | compact PyTorch MAPPO/IPPO: categorical actors, critic(s), categorical PPO, GAE |
 | `qmix.py` | compact PyTorch QMIX/VDN: per-agent Q-networks, monotonic mixer, replay buffer, target networks |
 | `train.py` | PPO and value-based training loops, deterministic evaluation, checkpointing, plots |
+| `stats.py` | dependency-free robust evaluation statistics: IQM, bootstrap CIs, probability of improvement, performance profiles, thresholds |
 
 API:
 
@@ -215,6 +216,33 @@ telemetry fields do not alter dynamics or the Unity parity contract.
   warmup, Adam `lr=1e-4`, gradient norm clip 10.
 - Shared evaluation and checkpointing path with MAPPO: public `act(obs, state,
   deterministic)` and `QMIX.from_checkpoint(...)`.
+
+### Benchmark statistics and reliability
+
+- `stats.py` implements dependency-free robust summaries used by
+  `scripts/run_benchmarks.py`: interquartile mean (mean of observations between
+  the 25th and 75th percentiles, inclusive, matching rliable's IQM), percentile
+  bootstrap 95% confidence intervals (10,000 resamples with a fixed seed),
+  Mann–Whitney probability of improvement, pairwise bootstrap CIs for
+  differences in mean and IQM, single-task performance profiles (fraction of runs
+  at or above a return threshold), and steps-to-threshold sample efficiency.
+- Unit of observation: training seeds (`n=10`) for learned policies, using each
+  seed's mean over 50 held-out evaluation episodes; held-out evaluation episodes
+  (`n=50`) for training-free baselines. Evaluation seeds are shared across
+  algorithms, so per-seed scores are paired, but pairwise bootstrap comparisons
+  resample each algorithm's seeds independently (conservative relative to paired
+  resampling).
+- Compute matching: all learned policies use 384,000 environment steps per seed
+  (3.84M total across 10 seeds). Because PPO epochs and off-policy QMIX/VDN
+  updates differ in cost, the report also records optimizer steps
+  (derived for PPO from epochs/minibatches; recorded gradient steps for
+  QMIX/VDN), wall-clock seconds and throughput per seed, mean held-out eval
+  return over training, and steps/time to reach fixed return thresholds
+  (10, 11, 12). Wall-clock is measured locally while runs share an 8-core CPU,
+  so timings are indicative rather than a hardware benchmark.
+- With 10 seeds, IQM and trimmed summaries remain approximate; the benchmark
+  reports both t-intervals and bootstrap intervals and does not claim
+  significance for overlapping intervals.
 
 ## 7. Unity project (`unity/CoopCity/`)
 

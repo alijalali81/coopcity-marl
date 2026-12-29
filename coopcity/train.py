@@ -110,10 +110,10 @@ def evaluate_agent(
     return _aggregate(results)
 
 
-def evaluate_policy(
+def evaluate_policy_episodes(
     policy, env: CoopCityEnv, episodes: int, seed_base: int = 1000
-) -> dict[str, float]:
-    """Evaluate a callable ``policy(env) -> actions`` on held-out seeds."""
+) -> list[dict[str, float]]:
+    """Per-episode evaluation records for a callable ``policy(env) -> actions``."""
     results = []
     for ep in range(episodes):
         obs, state = env.reset(seed=seed_base + ep)
@@ -126,7 +126,14 @@ def evaluate_policy(
             total += float(rewards[0])
             done = bool(dones[0])
         results.append(_episode_eval_record(total, info))
-    return _aggregate(results)
+    return results
+
+
+def evaluate_policy(
+    policy, env: CoopCityEnv, episodes: int, seed_base: int = 1000
+) -> dict[str, float]:
+    """Evaluate a callable ``policy(env) -> actions`` on held-out seeds."""
+    return _aggregate(evaluate_policy_episodes(policy, env, episodes, seed_base))
 
 
 def _plot(metrics: dict, path: Path) -> None:

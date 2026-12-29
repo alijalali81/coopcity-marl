@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Train MAPPO and IPPO on CoopCity across seeds and rebuild benchmark artifacts.
+# Train MAPPO, IPPO, QMIX and VDN on CoopCity across seeds and rebuild benchmark artifacts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SEEDS=(0 1 2 3 4)
+SEEDS=(0 1 2 3 4 5 6 7 8 9)
 if [[ -n "${SEEDS_OVERRIDE:-}" ]]; then
   read -r -a SEEDS <<< "${SEEDS_OVERRIDE}"
 fi

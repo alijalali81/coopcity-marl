@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -32,7 +33,23 @@ from coopcity import (  # noqa: E402
 )
 from coopcity.mappo import MAPPO  # noqa: E402
 from coopcity.qmix import QMIX  # noqa: E402
-from coopcity.train import evaluate_agent, evaluate_policy  # noqa: E402
+from coopcity.stats import (  # noqa: E402
+    bootstrap_ci,
+    bootstrap_diff_ci,
+    performance_profile,
+    prob_of_improvement,
+    steps_to_threshold,
+    summarize,
+)
+from coopcity.train import (  # noqa: E402
+    _aggregate,
+    evaluate_agent,
+    evaluate_policy_episodes,
+)
+
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 0
+SAMPLE_EFFICIENCY_THRESHOLDS = (10.0, 11.0, 12.0)
 
 # Two-sided 95% Student-t critical values (df -> t), with interpolation
 # between the tabulated knots and the normal limit beyond 120. Keeping the
@@ -117,18 +134,18 @@ def _stats_over_seeds(values: list[float]) -> tuple[float, float]:
 def evaluate_baselines(eval_episodes: int, seed_base: int) -> dict:
     env = CoopCityEnv(CityConfig(seed=seed_base))
     rng = np.random.default_rng(seed_base)
-    random_stats = evaluate_policy(
-        lambda e: random_action(e, rng), env, eval_episodes, seed_base
-    )
-    greedy_stats = evaluate_policy(greedy_action, env, eval_episodes, seed_base)
-    reservation_stats = evaluate_policy(
-        reservation_greedy_action, env, eval_episodes, seed_base
-    )
-    return {
-        "random": _add_episode_ci(random_stats, eval_episodes),
-        "greedy": _add_episode_ci(greedy_stats, eval_episodes),
-        "reservation_greedy": _add_episode_ci(reservation_stats, eval_episodes),
+    policies = {
+        "random": lambda e: random_action(e, rng),
+        "greedy": greedy_action,
+        "reservation_greedy": reservation_greedy_action,
     }
+    out: dict[str, dict] = {}
+    for name, policy in policies.items():
+        records = evaluate_policy_episodes(policy, env, eval_episodes, seed_base)
+        stats = _add_episode_ci(_aggregate(records), eval_episodes)
+        stats["episode_returns"] = [float(r["return"]) for r in records]
+        out[name] = stats
+    return out
 
 
 def evaluate_runs(
@@ -166,6 +183,8 @@ def evaluate_runs(
                     "eval": stats,
                     "checkpoint": str(checkpoint),
                     "config": train_metrics.get("config", {}),
+                    "wall_time_sec": train_metrics.get("wall_time_sec"),
+                    "grad_steps": train_metrics.get("grad_steps"),
                     "episode_returns": train_metrics.get("episode_returns", []),
                     "eval_history": train_metrics.get("eval_history", []),
                 }
@@ -182,6 +201,235 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, float]:
         agg[f"{key}_std"] = std
         agg[f"{key}_ci95"] = _ci95_from_values(values)
     return agg
+
+
+def _optimizer_steps_per_seed(config: dict, updates: int) -> int | None:
+    """Derive PPO actor + critic optimizer steps from a saved train config."""
+    try:
+        steps = int(config["rollout_steps"])
+        epochs = int(config["ppo_epochs"])
+        minibatch = max(1, int(config["minibatch_size"]))
+        agents = int(config["num_agents"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if config.get("share_actor"):
+        actor = epochs * math.ceil(steps * agents / minibatch)
+    else:
+        actor = epochs * agents * math.ceil(steps / minibatch)
+    if config.get("centralized_critic"):
+        critic = epochs * math.ceil(steps / minibatch)
+    else:
+        critic = epochs * agents * math.ceil(steps / minibatch)
+    return int(updates * (actor + critic))
+
+
+def _build_reliability(
+    baselines: dict,
+    algorithms: dict,
+    n_boot: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict:
+    """Robust summaries and pairwise bootstrap comparisons for eval return."""
+    scores: dict[str, list[float]] = {}
+    units: dict[str, str] = {}
+    for key in ("random", "greedy", "reservation_greedy"):
+        if key in baselines:
+            scores[key] = [float(v) for v in baselines[key].get("episode_returns", [])]
+            units[key] = "held-out evaluation episodes"
+    for algo, data in algorithms.items():
+        scores[algo] = [
+            float(run["eval"]["return_mean"]) for run in data["runs"]
+        ]
+        units[algo] = "training seeds (per-seed mean over held-out episodes)"
+
+    summaries = {
+        key: summarize(values, n_boot=n_boot, confidence=0.95, seed=seed)
+        for key, values in scores.items()
+        if values
+    }
+    learned = list(algorithms.keys())
+    prob_matrix = {
+        a: {b: prob_of_improvement(scores[a], scores[b]) for b in learned}
+        for a in learned
+    }
+    contrasts = []
+    for i, a in enumerate(learned):
+        for b in learned[i + 1 :]:
+            mean_diff, mean_lo, mean_hi = bootstrap_diff_ci(
+                scores[a], scores[b], stat="mean", n_boot=n_boot, seed=seed
+            )
+            iqm_diff, iqm_lo, iqm_hi = bootstrap_diff_ci(
+                scores[a], scores[b], stat="iqm", n_boot=n_boot, seed=seed
+            )
+            contrasts.append(
+                {
+                    "a": a,
+                    "b": b,
+                    "mean_diff": mean_diff,
+                    "mean_diff_ci95": [mean_lo, mean_hi],
+                    "iqm_diff": iqm_diff,
+                    "iqm_diff_ci95": [iqm_lo, iqm_hi],
+                    "prob_a_gt_b": prob_of_improvement(scores[a], scores[b]),
+                }
+            )
+    return {
+        "method": {
+            "confidence": 0.95,
+            "n_boot": n_boot,
+            "rng_seed": seed,
+            "iqm": (
+                "mean of observations between the 25th and 75th percentiles "
+                "(inclusive), matching rliable's IQM"
+            ),
+            "bootstrap": (
+                "percentile bootstrap resampling the unit of observation with "
+                "replacement"
+            ),
+            "units": units,
+        },
+        "summaries": summaries,
+        "pairwise_learned": {
+            "prob_improvement": prob_matrix,
+            "contrasts": contrasts,
+        },
+    }
+
+
+def _build_compute(
+    algorithms: dict,
+    protocol: dict,
+    n_boot: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict:
+    """Compute-matched view: steps, wall-clock, and time to return thresholds."""
+    updates = int(protocol["updates"])
+    env_steps = int(protocol["env_steps"])
+    rollout_steps = int(protocol["rollout_steps"])
+    out: dict = {
+        "notes": [
+            "All learned policies use the same environment-step budget per seed.",
+            "PPO optimizer steps are derived from epochs x minibatches x actor/critic passes; QMIX/VDN counts are recorded gradient steps.",
+            "Wall-clock is measured on local CPU during training; timings are indicative rather than a hardware benchmark.",
+            "Estimated wall-clock to threshold scales full-run wall time by first_threshold_update / updates.",
+        ],
+        "baselines": "Heuristic baselines are training-free (0 training environment steps).",
+        "thresholds": list(SAMPLE_EFFICIENCY_THRESHOLDS),
+        "learned": {},
+    }
+    for algo, data in algorithms.items():
+        runs = data["runs"]
+        walls = [
+            float(run["wall_time_sec"])
+            for run in runs
+            if run.get("wall_time_sec") is not None
+        ]
+        throughput = [env_steps / w for w in walls if w > 0]
+        wall_summary = (
+            summarize(walls, n_boot=n_boot, seed=seed) if walls else None
+        )
+        throughput_summary = (
+            summarize(throughput, n_boot=n_boot, seed=seed) if throughput else None
+        )
+
+        recorded = [
+            int(run["grad_steps"])
+            for run in runs
+            if run.get("grad_steps") is not None
+        ]
+        optimizer_summary: dict | None = None
+        if recorded:
+            optimizer_summary = {
+                "value": int(round(float(np.mean(recorded)))),
+                "min": int(min(recorded)),
+                "max": int(max(recorded)),
+                "source": "recorded gradient steps",
+            }
+        else:
+            derived = [
+                _optimizer_steps_per_seed(run.get("config", {}), updates)
+                for run in runs
+            ]
+            derived = [v for v in derived if v is not None]
+            if derived:
+                optimizer_summary = {
+                    "value": int(round(float(np.mean(derived)))),
+                    "min": int(min(derived)),
+                    "max": int(max(derived)),
+                    "source": "derived from PPO epochs/minibatches (actor + critic optimizer steps)",
+                }
+
+        curve_means = []
+        for run in runs:
+            vals = [
+                float(point["return_mean"])
+                for point in run.get("eval_history", [])
+                if "return_mean" in point
+            ]
+            if vals:
+                curve_means.append(float(np.mean(vals)))
+        curve_summary = (
+            summarize(curve_means, n_boot=n_boot, seed=seed)
+            if curve_means
+            else None
+        )
+
+        threshold_rows = []
+        for threshold in SAMPLE_EFFICIENCY_THRESHOLDS:
+            reached = []
+            for run in runs:
+                update = steps_to_threshold(run.get("eval_history", []), threshold)
+                if update is None:
+                    continue
+                wall = run.get("wall_time_sec")
+                est_wall = (
+                    float(wall) * update / updates
+                    if wall is not None and updates > 0
+                    else None
+                )
+                reached.append(
+                    {
+                        "seed": run["seed"],
+                        "update": update,
+                        "env_steps": update * rollout_steps,
+                        "est_wall_sec": est_wall,
+                    }
+                )
+            row: dict = {
+                "threshold": threshold,
+                "reached_seeds": len(reached),
+                "total_seeds": len(runs),
+                "median_update": None,
+                "median_env_steps": None,
+                "median_est_wall_sec": None,
+            }
+            if reached:
+                row["median_update"] = float(
+                    np.median([x["update"] for x in reached])
+                )
+                row["median_env_steps"] = float(
+                    np.median([x["env_steps"] for x in reached])
+                )
+                ests = [
+                    x["est_wall_sec"]
+                    for x in reached
+                    if x["est_wall_sec"] is not None
+                ]
+                row["median_est_wall_sec"] = (
+                    float(np.median(ests)) if ests else None
+                )
+            threshold_rows.append(row)
+
+        out["learned"][algo] = {
+            "seeds": len(runs),
+            "env_steps_per_seed": env_steps,
+            "total_env_steps": env_steps * len(runs),
+            "optimizer_steps_per_seed": optimizer_summary,
+            "wall_time_sec": wall_summary,
+            "env_steps_per_sec": throughput_summary,
+            "mean_eval_return_over_training": curve_summary,
+            "thresholds": threshold_rows,
+        }
+    return out
 
 
 def _plot(results: dict, out_dir: Path) -> None:
@@ -389,6 +637,198 @@ def _plot(results: dict, out_dir: Path) -> None:
     fig.savefig(out_dir / "python_coordination.png")
     plt.close(fig)
 
+    # Reliability figure: per-seed distributions, performance profile,
+    # mean/IQM with bootstrap intervals, and sample-efficiency curves.
+    reliability = results.get("reliability", {})
+    summaries = reliability.get("summaries", {})
+    learned_keys = list(results["algorithms"].keys())
+    baseline_keys = [
+        k
+        for k in ("random", "greedy", "reservation_greedy")
+        if k in results["baselines"]
+    ]
+    policy_keys = baseline_keys + learned_keys
+    seed_scores = {
+        key: np.asarray(
+            [run["eval"]["return_mean"] for run in results["algorithms"][key]["runs"]],
+            dtype=np.float64,
+        )
+        for key in learned_keys
+    }
+    episode_scores = {
+        key: np.asarray(
+            results["baselines"][key].get("episode_returns", []),
+            dtype=np.float64,
+        )
+        for key in baseline_keys
+    }
+    all_scores = {**episode_scores, **seed_scores}
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.4))
+
+    # (a) Per-seed evaluation returns: boxplot plus individual seed points.
+    ax = axes[0, 0]
+    seed_lists = [seed_scores[key] for key in learned_keys]
+    if seed_lists and all(vals.size for vals in seed_lists):
+        bp = ax.boxplot(
+            seed_lists,
+            patch_artist=True,
+            widths=0.45,
+            showfliers=False,
+            medianprops={"color": "#111827", "linewidth": 1.2},
+        )
+        for patch, key in zip(bp["boxes"], learned_keys):
+            patch.set_facecolor(colors.get(key, "tab:gray"))
+            patch.set_alpha(0.28)
+        rng = np.random.default_rng(0)
+        for i, key in enumerate(learned_keys, start=1):
+            vals = seed_scores[key]
+            jitter = rng.uniform(-0.11, 0.11, size=vals.size)
+            ax.scatter(
+                i + jitter,
+                vals,
+                s=24,
+                color=colors.get(key, "tab:gray"),
+                edgecolors="#111827",
+                linewidths=0.4,
+                zorder=3,
+            )
+        ax.set_xticks(
+            range(1, len(learned_keys) + 1),
+            [short_names.get(k, k.upper()) for k in learned_keys],
+        )
+    for key in ("greedy", "reservation_greedy"):
+        if key in results["baselines"]:
+            mean_return = results["baselines"][key]["return_mean"]
+            ax.axhline(
+                mean_return,
+                color=colors[key],
+                linestyle="--" if key == "greedy" else "-.",
+                linewidth=1.1,
+                label=f"{short_names[key]} mean ({mean_return:.2f})",
+            )
+    ax.set_ylabel("per-seed mean eval return (50 episodes)")
+    ax.set_title("(a) Per-seed evaluation returns (10 seeds)")
+    ax.legend(fontsize=7)
+
+    # (b) Performance profile / empirical score tail probability.
+    ax = axes[0, 1]
+    finite_scores = [arr for arr in all_scores.values() if arr.size]
+    if finite_scores:
+        lo = min(float(arr.min()) for arr in finite_scores)
+        hi = max(float(arr.max()) for arr in finite_scores)
+        thresholds = np.linspace(lo, hi, 160)
+        line_styles = {"random": ":", "greedy": "--", "reservation_greedy": "-."}
+        for key in policy_keys:
+            arr = all_scores[key]
+            if not arr.size:
+                continue
+            ax.plot(
+                thresholds,
+                performance_profile(arr, thresholds),
+                color=colors.get(key, "tab:gray"),
+                linestyle=line_styles.get(key, "-"),
+                linewidth=1.7 if key in learned_keys else 1.2,
+                label=short_names.get(key, key.upper()),
+            )
+        ax.set_xlabel("deterministic evaluation return threshold")
+        ax.set_ylabel("fraction of runs ≥ threshold")
+        ax.set_ylim(-0.02, 1.02)
+        ax.set_title("(b) Performance profile (learned: seeds; baselines: episodes)")
+        ax.legend(fontsize=7, ncol=2)
+
+    # (c) Mean and IQM with 95% bootstrap confidence intervals.
+    ax = axes[1, 0]
+    y_positions = np.arange(len(policy_keys))
+    for offset, stat_key, marker, label in (
+        (0.17, "iqm", "o", "IQM (± 95% bootstrap CI)"),
+        (-0.17, "mean", "^", "mean (± 95% bootstrap CI)"),
+    ):
+        valid: list[tuple[int, float, float, float, str]] = []
+        for idx, key in enumerate(policy_keys):
+            summary = summaries.get(key)
+            if not summary:
+                continue
+            center = float(summary[stat_key])
+            lo = max(0.0, center - float(summary[f"{stat_key}_ci95_lo"]))
+            hi = max(0.0, float(summary[f"{stat_key}_ci95_hi"]) - center)
+            valid.append((idx, center, lo, hi, key))
+        for idx, center, lo, hi, key in valid:
+            ax.errorbar(
+                center,
+                idx + offset,
+                xerr=[[lo], [hi]],
+                fmt=marker,
+                color=colors.get(key, "tab:gray"),
+                capsize=3,
+                markersize=6,
+                markeredgecolor="#111827",
+                markeredgewidth=0.4,
+            )
+        ax.scatter([], [], marker=marker, color="#334155", label=label)
+    ax.set_yticks(
+        y_positions, [short_names.get(k, k.upper()) for k in policy_keys]
+    )
+    ax.invert_yaxis()
+    ax.set_xlabel("deterministic evaluation return")
+    ax.set_title("(c) Mean and IQM with 95% bootstrap CI")
+    ax.legend(fontsize=7, loc="lower left")
+
+    # (d) Sample efficiency: held-out eval return vs environment steps.
+    ax = axes[1, 1]
+    for key in learned_keys:
+        runs = results["algorithms"][key]["runs"]
+        histories = [run["eval_history"] for run in runs if run.get("eval_history")]
+        if not histories:
+            continue
+        min_len = min(len(history) for history in histories)
+        xs = np.array(
+            [
+                history["update"] * results["protocol"]["rollout_steps"] / 1000.0
+                for history in histories[0][:min_len]
+            ]
+        )
+        y = np.array(
+            [
+                [point["return_mean"] for point in history[:min_len]]
+                for history in histories
+            ]
+        )
+        mean_curve = y.mean(axis=0)
+        bands = np.array(
+            [
+                bootstrap_ci(y[:, j], stat="mean", n_boot=1000, seed=0)
+                for j in range(min_len)
+            ]
+        )
+        ax.plot(
+            xs,
+            mean_curve,
+            color=colors.get(key),
+            marker="o",
+            markersize=3,
+            label=key.upper(),
+        )
+        ax.fill_between(
+            xs, bands[:, 0], bands[:, 1], color=colors.get(key), alpha=0.14
+        )
+    for key in ("greedy", "reservation_greedy"):
+        if key in results["baselines"]:
+            ax.axhline(
+                results["baselines"][key]["return_mean"],
+                color=colors[key],
+                linestyle="--" if key == "greedy" else "-.",
+                linewidth=1.0,
+                label=short_names[key],
+            )
+    ax.set_xlabel("environment steps per seed (thousands)")
+    ax.set_ylabel("held-out eval return")
+    ax.set_title("(d) Sample efficiency (mean with 95% bootstrap CI)")
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_dir / "python_reliability.png")
+    plt.close(fig)
+
 
 def _write_markdown(results: dict, path: Path) -> None:
     lines = [
@@ -405,6 +845,9 @@ def _write_markdown(results: dict, path: Path) -> None:
         f"- Deterministic evaluation: {results['protocol']['eval_episodes']} held-out episodes "
         f"(reset seeds {results['protocol']['eval_seed_base']}.."
         f"{results['protocol']['eval_seed_base'] + results['protocol']['eval_episodes'] - 1})",
+        f"- Training checkpoints: held-out evaluation every "
+        f"{results['protocol'].get('train_eval_every', 100)} updates with "
+        f"{results['protocol'].get('train_eval_episodes', 20)} episodes (used for learning curves and sample-efficiency thresholds).",
         f"- Hidden units: {results['protocol']['hidden']}, device: `{results['protocol']['device']}`",
         "",
         "## Baselines and learned policies",
@@ -505,6 +948,128 @@ def _write_markdown(results: dict, path: Path) -> None:
             )
         )
 
+    display_names = {
+        "random": "Random policy",
+        "greedy": "Greedy heuristic",
+        "reservation_greedy": "Reservation greedy",
+        "mappo": "MAPPO (learned)",
+        "ippo": "IPPO (learned)",
+        "qmix": "QMIX (learned)",
+        "vdn": "VDN (learned)",
+    }
+    baselines_order = [
+        k for k in ("random", "greedy", "reservation_greedy") if k in results["baselines"]
+    ]
+    learned_order = list(results["algorithms"].keys())
+    policy_order = baselines_order + learned_order
+
+    reliability = results.get("reliability", {})
+    summaries = reliability.get("summaries", {})
+    if summaries:
+        lines += [
+            "",
+            "## Reliability and bootstrap statistics",
+            "",
+            "The t-intervals above are sensitive to a single unlucky seed. This table adds robust summaries used for small-sample RL evaluation (median/IQR, IQM, min–max) and percentile bootstrap 95% CIs. The resampling unit is the training seed for learned policies (per-seed mean over the held-out episodes) and the held-out episode for the training-free baselines. IQM is the mean of observations between the 25th and 75th percentiles (inclusive), matching rliable's definition; bootstrap CIs use 10,000 resamples with a fixed seed.",
+            "",
+            "| Policy | Unit (n) | Mean | Mean bootstrap 95% CI | Median [IQR] | IQM | IQM bootstrap 95% CI | Min–Max |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for key in policy_order:
+            summary = summaries.get(key)
+            if not summary:
+                continue
+            unit = "episodes" if key in baselines_order else "seeds"
+            lines.append(
+                f"| {display_names.get(key, key.upper())} | {unit} ({summary['n']}) "
+                f"| {summary['mean']:.2f} | [{summary['mean_ci95_lo']:.2f}, {summary['mean_ci95_hi']:.2f}] "
+                f"| {summary['median']:.2f} [{summary['q25']:.2f}, {summary['q75']:.2f}] "
+                f"| {summary['iqm']:.2f} | [{summary['iqm_ci95_lo']:.2f}, {summary['iqm_ci95_hi']:.2f}] "
+                f"| {summary['min']:.2f}–{summary['max']:.2f} |"
+            )
+        contrasts = reliability.get("pairwise_learned", {}).get("contrasts", [])
+        if contrasts:
+            lines += [
+                "",
+                "### Pairwise comparisons (learned policies, seed-level eval returns)",
+                "",
+                "`Δ mean` and `Δ IQM` are A − B, with independent percentile bootstrap 95% CIs over the training seeds. `P(A > B)` is the probability that a random seed from A scores above a random seed from B (ties count 0.5; Mann–Whitney probability of superiority).",
+                "",
+                "| Comparison (A − B) | Δ mean [95% CI] | Δ IQM [95% CI] | P(A > B) |",
+                "|---|---:|---:|---:|",
+            ]
+            for contrast in contrasts:
+                mean_lo, mean_hi = contrast["mean_diff_ci95"]
+                iqm_lo, iqm_hi = contrast["iqm_diff_ci95"]
+                lines.append(
+                    f"| {contrast['a'].upper()} − {contrast['b'].upper()} "
+                    f"| {contrast['mean_diff']:+.2f} [{mean_lo:+.2f}, {mean_hi:+.2f}] "
+                    f"| {contrast['iqm_diff']:+.2f} [{iqm_lo:+.2f}, {iqm_hi:+.2f}] "
+                    f"| {contrast['prob_a_gt_b']:.2f} |"
+                )
+
+    compute = results.get("compute", {})
+    if compute.get("learned"):
+        lines += [
+            "",
+            "## Compute-matched comparison",
+            "",
+            f"All learned policies use the same environment-step budget ({results['protocol']['env_steps']:,} per seed; "
+            f"{results['protocol']['env_steps'] * n_seeds:,} across all seeds). Compute still differs because PPO takes several "
+            "epochs and actor/critic passes per outer update, while QMIX/VDN take off-policy gradient steps inside each rollout. "
+            "Wall-clock is recorded during training on a local CPU (single-threaded per job; runs shared the machine) and is indicative rather than a hardware benchmark.",
+            "",
+            "| Algorithm | Env steps / seed | Optimizer steps / seed | Wall-clock / seed (s) | Throughput (env steps/s) | Mean eval return over training |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for algo in learned_order:
+            comp = compute["learned"][algo]
+            optimizer = comp.get("optimizer_steps_per_seed")
+            optimizer_text = f"{optimizer['value']:,}" if optimizer else "—"
+            wall = comp.get("wall_time_sec") or {}
+            throughput = comp.get("env_steps_per_sec") or {}
+            curve = comp.get("mean_eval_return_over_training") or {}
+            lines.append(
+                f"| {algo.upper()} | {comp['env_steps_per_seed']:,} | {optimizer_text} "
+                f"| {wall.get('mean', float('nan')):.1f} ± {wall.get('std', float('nan')):.1f} "
+                f"(median {wall.get('median', float('nan')):.1f}) "
+                f"| {throughput.get('mean', float('nan')):.0f} ± {throughput.get('std', float('nan')):.0f} "
+                f"| {curve.get('mean', float('nan')):.2f} ± {curve.get('std', float('nan')):.2f} |"
+            )
+        lines += [
+            "",
+            "PPO optimizer-step counts are derived from `updates × epochs × minibatches × actor/critic passes`; QMIX/VDN counts are recorded gradient steps. The last column averages the held-out evaluation return across all training checkpoints, so it rewards fast learning as well as final performance.",
+            "",
+            "### Sample efficiency: steps to reach an eval return threshold",
+            "",
+            "Cells show how many seeds reached the threshold at any evaluation checkpoint, the median environment steps among those seeds (first checkpoint where the mean return over the training-eval episodes was ≥ threshold), and an estimated wall-clock obtained by scaling the full training wall time by `first_update / total_updates`. Training checkpoints are evaluated every "
+            f"{results['protocol'].get('train_eval_every', 100)} updates, so step resolution is "
+            f"{results['protocol']['rollout_steps'] * results['protocol'].get('train_eval_every', 100):,} environment steps. Baselines are training-free and omitted.",
+            "",
+            "| Eval return threshold | " + " | ".join(a.upper() for a in learned_order) + " |",
+            "|---:|" + "---:|" * len(learned_order),
+        ]
+        for threshold in compute.get("thresholds", []):
+            cells = []
+            for algo in learned_order:
+                row = next(
+                    (
+                        r
+                        for r in compute["learned"][algo]["thresholds"]
+                        if r["threshold"] == threshold
+                    ),
+                    None,
+                )
+                if not row or row["reached_seeds"] == 0:
+                    cells.append(f"0/{compute['learned'][algo]['seeds']} seeds")
+                else:
+                    cells.append(
+                        f"{row['reached_seeds']}/{row['total_seeds']} seeds · "
+                        f"{row['median_env_steps'] / 1000.0:.1f}k steps · "
+                        f"~{row['median_est_wall_sec']:.0f} s"
+                    )
+            lines.append(f"| ≥ {threshold:.1f} | " + " | ".join(cells) + " |")
+
     lines += [
         "",
         "## Coordination metrics",
@@ -572,6 +1137,7 @@ def _write_markdown(results: dict, path: Path) -> None:
         "- `benchmarks/python_learning_curves.png` — training and evaluation curves.",
         "- `benchmarks/python_eval_summary.png` — final eval comparison.",
         "- `benchmarks/python_coordination.png` — blocked moves, redundant visits and delivery imbalance.",
+        "- `benchmarks/python_reliability.png` — per-seed distributions, performance profile, bootstrap mean/IQM intervals and sample-efficiency curves.",
         "",
         "The Unity ML-Agents environment mirrors the same observation, action, reward",
         "and episode semantics. This benchmark runs the Python digital twin so it is fast and",
@@ -589,13 +1155,16 @@ def main(argv: list[str] | None = None) -> None:
         default=["mappo", "ippo", "qmix", "vdn"],
         choices=["mappo", "ippo", "qmix", "vdn"],
     )
-    p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
+    p.add_argument("--seeds", nargs="+", type=int, default=list(range(10)))
     p.add_argument("--eval-episodes", type=int, default=50)
     p.add_argument("--eval-seed-base", type=int, default=1000)
     p.add_argument("--run-dir", default="runs")
     p.add_argument("--out-dir", default="benchmarks")
     p.add_argument("--updates", type=int, default=1500)
     p.add_argument("--rollout-steps", type=int, default=256)
+    p.add_argument("--train-eval-every", type=int, default=100)
+    p.add_argument("--train-eval-episodes", type=int, default=20)
+    p.add_argument("--bootstrap-resamples", type=int, default=BOOTSTRAP_RESAMPLES)
     p.add_argument("--no-plots", action="store_true")
     args = p.parse_args(argv)
 
@@ -621,16 +1190,35 @@ def main(argv: list[str] | None = None) -> None:
         "seeds": args.seeds,
         "eval_episodes": args.eval_episodes,
         "eval_seed_base": args.eval_seed_base,
+        "train_eval_every": args.train_eval_every,
+        "train_eval_episodes": args.train_eval_episodes,
         "hidden": 128,
         "device": "cpu",
         "algorithms": args.algos,
         "confidence": 0.95,
         "ci_method": "two-sided Student-t",
+        "bootstrap": {
+            "n_boot": args.bootstrap_resamples,
+            "confidence": 0.95,
+            "rng_seed": BOOTSTRAP_SEED,
+        },
     }
     results = {
         "protocol": protocol,
         "baselines": baselines,
         "algorithms": algorithms,
+        "reliability": _build_reliability(
+            baselines,
+            algorithms,
+            n_boot=args.bootstrap_resamples,
+            seed=BOOTSTRAP_SEED,
+        ),
+        "compute": _build_compute(
+            algorithms,
+            protocol,
+            n_boot=args.bootstrap_resamples,
+            seed=BOOTSTRAP_SEED,
+        ),
     }
     (out_dir / "python_results.json").write_text(
         json.dumps(results, indent=2), encoding="utf-8"
