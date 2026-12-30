@@ -163,10 +163,14 @@ talking points).
   diagnostics 2.0 and writes `benchmarks/DIAGNOSTICS.md`,
   `benchmarks/diagnostics.json` and `benchmarks/python_diagnostics.png`;
   `--telemetry-dir DIR` exports per-episode per-step JSON telemetry.
+- `scripts/run_m4_lite.py`: resumable runner and reporter for the M4-lite
+  heterogeneous-fleet and dynamic-demand study; writes
+  `benchmarks/M4_LITE.md`, `benchmarks/m4_results.json` and
+  `benchmarks/python_m4.png`.
 - `tests/`: unit tests (environment, city presets and context ablation,
   MAPPO/IPPO, QMIX/VDN, action masking and the legality study, coordination
-  diagnostics, statistics, benchmark and sweep reporting, Python↔Unity spec
-  parity).
+  diagnostics, M4-lite heterogeneous fleets/dynamic demand, statistics,
+  benchmark and sweep reporting, Python↔Unity spec parity).
 
 **Committed research artifacts**
 
@@ -181,6 +185,9 @@ talking points).
 - `benchmarks/DIAGNOSTICS.md`, `benchmarks/diagnostics.json`,
   `benchmarks/python_diagnostics.png` — coordination diagnostics 2.0
   (deadlocks, congestion, per-shop service time, hoarding, Gini, telemetry).
+- `benchmarks/M4_LITE.md`, `benchmarks/m4_results.json`,
+  `benchmarks/python_m4.png` — M4-lite heterogeneous fleet and dynamic demand
+  study.
 
 ## Repository layout
 
@@ -239,7 +246,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (82 tests, ~8 s on CPU).
+# Run the test suite (94 tests, ~8 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -275,6 +282,11 @@ python3 scripts/run_sweeps.py report
 python3 scripts/run_masking.py run --jobs 8
 python3 scripts/run_masking.py report
 
+# Train M4-lite heterogeneous/dynamic variants (resumable; 6 parallel jobs;
+# reuses the main default checkpoints) and rebuild the M4-lite report.
+python3 scripts/run_m4_lite.py run --jobs 6
+python3 scripts/run_m4_lite.py report
+
 # Coordination diagnostics 2.0 over the 10-seed runs and baselines; optionally
 # export per-episode per-step telemetry JSON.
 python3 scripts/analyze_runs.py --algos mappo ippo qmix vdn \
@@ -306,8 +318,12 @@ knobs used by the sweep studies:
 | `--preset` | `small`, `default`, `large`, `xlarge` | lattice city size, agents, factories, shops and step limit; observations resize automatically |
 | `--shaping-coef` / `--no-shaping` | `0.0`, `0.01`, `0.03`, `0.05` | target-set distance shaping weight |
 | `--no-context-features` | flag | zero observation indices 3–8 (four context flags + nearest-target offset) without changing dynamics or reward |
-| `--capacity` | `1`, `2`, `3` | truck capacity |
+| `--capacity` | `1`, `2`, `3` | homogeneous truck capacity |
 | `--shop-demand-min` / `--shop-demand-max` | `1`–`2`, `1`–`3`, `1`–`5` | per-shop demand range |
+| `--agent-capacities` | e.g. `1,2,3` | per-agent capacities (empty = homogeneous `--capacity`); adds fleet observation features |
+| `--agent-speeds` | e.g. `2,1,1` | per-agent cells moved per move action (empty = all 1); adds fleet observation features |
+| `--demand-arrival-interval` / `--demand-arrival-waves` | e.g. `30` / `2` | step interval and number of extra demand waves (0 waves = static) |
+| `--demand-arrival-min` / `--demand-arrival-max` | e.g. `1` / `2` | crates added per dynamic-demand wave |
 
 | Preset | Grid | Agents | Factories | Shops | Max steps |
 |---|---:|---:|---:|---:|---:|
@@ -774,6 +790,67 @@ export. Full tables, JSON and protocol are in
   imbalance ranking (per-truck mean deliveries: IPPO `5.3, 1.6, 0.8` vs
   reservation greedy `2.7, 3.0, 2.2`).
 
+### M4-lite: heterogeneous fleets and dynamic demand
+
+`scripts/run_m4_lite.py` extends the Python twin with two research knobs while
+keeping the default 12×12 configuration bit-identical (same map, 35-float
+observation, 110-float global state, rewards and RNG consumption):
+
+- **Heterogeneous fleet** (`--agent-capacities`, `--agent-speeds`): each truck
+  has its own pickup capacity and straight-line speed. A speed-s truck advances
+  up to `s` cells per move action and stops before the first wall or occupied
+  cell; only a move that enters no cell is penalised as blocked. Cargo is
+  normalised by each truck's own capacity, and two fleet features are appended
+  to observations (`own_capacity / max_capacity`, `own_speed / max_speed`), so
+  a heterogeneous 3-truck fleet has `obs_dim=37` and `state_dim=116`. The
+  legality mask handles mixed speeds conservatively (zero-penalty guarantee
+  preserved), and `greedy_action` is unchanged for Unity parity;
+  `reservation_greedy_action` uses per-agent capacities.
+- **Dynamic demand** (`--demand-arrival-interval`, `--demand-arrival-waves`,
+  `--demand-arrival-min`/`--max`): additional waves of crates arrive after
+  interactions on fixed steps. Wave totals are pre-sampled at reset and
+  distributed uniformly across shops; `initial_demand` and `remaining_demand`
+  include pending crates, and the episode completes only after all waves have
+  arrived and every crate is delivered. Diagnostics consume per-step
+  `delivered_by_shop` telemetry so arrivals are not mistaken for negative
+  deliveries.
+
+The study compares four conditions with 1,500 updates × 256 steps (384k
+environment steps), 3 seeds and 50 held-out episodes: `default` (reused main
+checkpoints), `hetero` (capacities `1/2/3`, speeds `2/1/1`), `dynamic` (waves
+of 1–2 crates at steps 30 and 60) and `hetero_dynamic` (both). Full tables and
+plots are in [`benchmarks/M4_LITE.md`](benchmarks/M4_LITE.md),
+[`benchmarks/m4_results.json`](benchmarks/m4_results.json) and
+`benchmarks/python_m4.png`.
+
+| Condition | MAPPO success / return | IPPO success / return | QMIX success / return | Reservation greedy success / return |
+|---|---:|---:|---:|---:|
+| `default` | 99.3% / `12.70` | 84.7% / `11.12` | 99.3% / `13.07` | 100% / `14.03` |
+| `hetero` | 33.3% / `8.67 ± 3.34` | 33.3% / `6.44 ± 5.69` | **100% / `13.41 ± 0.19`** | 100% / `13.64` |
+| `dynamic` | 48.0% / `11.30` | 15.3% / `8.58` | **96.0% / `16.15 ± 0.37`** | 100% / `18.48` |
+| `hetero_dynamic` | 0.0% / `1.94` | 0.0% / `4.80` | **94.0% / `16.31 ± 0.68`** | 74.0% / `16.88` |
+
+- **QMIX handles both shifts; PPO does not.** QMIX keeps 100% success with a
+  heterogeneous fleet and 94% on the combined task, with low seed variance
+  (`±0.19` to `±0.68`), while MAPPO and IPPO collapse to 0% success on
+  `hetero_dynamic`. Per-agent Q-networks specialize to the truck identities;
+  a shared-parameter PPO actor must resolve heterogeneous capacities/speeds
+  from local features alone and fails to coordinate them. Dynamic demand alone
+  already drops MAPPO to 48% and IPPO to 15% success.
+- **Dynamic waves break the simple greedy rule.** Greedy success falls from
+  46% to 12% on `dynamic` and 44% on `hetero_dynamic` because it commits to
+  nearest-target routes that ignore re-opened shops; reservation greedy keeps
+  100% on `dynamic` and 74% on the combined task (timeouts, not deadlocks).
+- **Early task-difficulty signal.** On `hetero_dynamic`, QMIX reaches higher
+  completion than reservation greedy (94% vs 74%) and does so faster (75 vs
+  106 steps), while returning slightly less (`16.31` vs `16.88`) because
+  delivery rewards are dominated by completion time. Returns are not directly
+  comparable across static and dynamic conditions (dynamic episodes contain
+  more crates).
+- **Three seeds.** All M4-lite intervals are wide; the PPO failure is clear,
+  but fine-grained ordering among QMIX variants should be confirmed with more
+  seeds.
+
 ## Unity ML-Agents training
 
 `config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO:
@@ -847,7 +924,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **82 tests pass** (~8 s on CPU).
+Current status: **94 tests pass** (~8 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -886,6 +963,10 @@ Current status: **82 tests pass** (~8 s on CPU).
   (`pickups == delivered + end_cargo`), deadlock/stall/frozen/state-cycle
   detection, shop service times, hoarding, heatmaps, telemetry export, strict
   JSON and report/plot generation.
+- `tests/test_m4_lite.py` — heterogeneous capacity/speed config, fleet
+  observation features, multi-cell movement and partial-progress rules,
+  dynamic-demand scheduling/completion, mixed-speed mask legality, M4 CLI
+  parsing, resumable job collection and a real-checkpoint M4 report test.
 - `tests/test_env.py` also covers coordination telemetry accounting (per-agent
   deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
@@ -969,6 +1050,10 @@ Core references:
   product-set mask guarantees zero penalties but rejects some jointly legal
   moves (it hurts reservation greedy under post-hoc masking), and Unity does
   not apply it; its measured gains are on 3 training seeds in the Python twin.
+- **M4-lite extensions are Python-only.** Heterogeneous capacities/speeds and
+  dynamic demand arrivals are not implemented in the Unity scene yet; the
+  M4-lite study uses 3 seeds and 50 held-out episodes per condition, so its
+  confidence intervals are correspondingly wide.
 - **Reward shaping.** Shaping and pickup rewards were chosen after diagnosing
   the stay-still local optimum. The shaping/context ablation in
   [`benchmarks/SWEEPS.md`](benchmarks/SWEEPS.md) shows the context features and
@@ -995,7 +1080,8 @@ and likely interview questions. A concise description you can adapt:
 > confidence intervals, IQM, performance profiles, compute-matched comparisons,
 > random/greedy/reservation-greedy baselines, action-masking study,
 > coordination diagnostics 2.0 (deadlocks, congestion, hoarding, Gini,
-> telemetry), 82 unit tests and plots.
+> telemetry), M4-lite heterogeneous-fleet/dynamic-demand study, 94 unit tests
+> and plots.
 
 ## License
 

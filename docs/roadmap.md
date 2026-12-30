@@ -4,7 +4,8 @@
 
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
   and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination diagnostics 2.0,
-  action masking / legality study, 82 tests, 10-seed benchmarks with t and
+  action masking / legality study, M4-lite heterogeneous fleets and dynamic
+  demand (`benchmarks/M4_LITE.md`), 94 tests, 10-seed benchmarks with t and
   bootstrap confidence intervals, IQM, performance profiles, compute-matched
   comparisons and plots, plus completed shaping, capacity/demand and
   grid/agent scaling sweeps (19 conditions, `benchmarks/SWEEPS.md`).
@@ -18,9 +19,14 @@
   action sequences in the Python twin. Document any differences caused by
   execution order on contested cells (sequential versus seeded random-order move
   resolution in the Python twin).
-- **M4 — Richer city/manufacturing.** Multi-step production (parts → assembly
-  → goods), warehouses as intermediate storage, multiple goods types,
-  heterogeneous truck capacities/speeds, dynamic demand arrivals.
+- **M4 — Richer city/manufacturing (M4-lite done; full M4 planned).**
+  **M4-lite** adds heterogeneous truck capacities/speeds and dynamic demand
+  waves to the Python twin (`benchmarks/M4_LITE.md`). QMIX keeps 100% success
+  on the heterogeneous fleet and 94% on the combined task, while MAPPO/IPPO
+  collapse to 0% on the combined task; reservation greedy reaches 100% on
+  `hetero`, 100% on `dynamic` and 74% on `hetero_dynamic`. Remaining full-M4
+  items: multi-step production (parts → assembly → goods), warehouses as
+  intermediate storage and multiple goods types.
 - **M5 — More algorithms (partially done).** QMIX/VDN on the discrete twin are
   implemented with a normalised monotonic mixer, replay buffer and a 10-seed
   benchmark: QMIX return `13.06 ± 0.24` (bootstrap 95% CI `[12.89, 13.18]`,
@@ -36,6 +42,12 @@
   dispatch.
 - **M7 — Visual observations.** Add a local grid/ray sensor in Unity and
   compare sample efficiency with the structured vector observation.
+
+**Next up:** M6 hierarchical coordination in the Python twin (dispatcher
+assigns shops to trucks while low-level policies navigate), followed by M5
+HAPPO for heterogeneous fleets and the joint-aware mask v2 / extra-seeds /
+demo refresh. Unity M1/M2/M3 and visual M7 remain blocked until the project
+can be opened in Unity 2023.2.
 
 ## Immediate next experiments
 
@@ -118,6 +130,18 @@
    (pickup utilisation 67–73%) vs reservation greedy 0.92 crates (89.8%);
    shops `(10,4)` and `(4,10)` are served first, `(10,7)` and `(7,10)` are
    bottlenecks.
+9. **M4-lite heterogeneous fleets and dynamic demand (done, 3 seeds).**
+   `scripts/run_m4_lite.py` compares `default`, `hetero` (capacities 1/2/3,
+   speeds 2/1/1), `dynamic` (two waves at steps 30/60 adding 1–2 crates) and
+   `hetero_dynamic` for MAPPO/IPPO/QMIX (384k steps, 50 held-out episodes;
+   `benchmarks/M4_LITE.md`). QMIX is robust: 100% success / `13.41 ± 0.19` on
+   `hetero` (39.7 steps), 96% / `16.15 ± 0.37` on `dynamic`, and 94% /
+   `16.31 ± 0.68` on `hetero_dynamic` (75.1 steps vs reservation greedy 74% /
+   `16.88` / 106.0 steps). MAPPO and IPPO fail on `hetero_dynamic` (0% both;
+   returns `1.94` / `4.80`) and drop on `dynamic` (48.0% / 15.3%), showing
+   shared-parameter PPO does not exploit fleet heterogeneity. The default
+   12x12 configuration remains bit-identical (verified by deterministic
+   snapshot hashes), and `greedy_action` is untouched for Unity parity.
 
 ## Resume / interview framing
 
@@ -142,8 +166,8 @@ Talking points:
   evaluation on held-out seeds; diagnosed the "policy collapses to staying"
   local optimum and fixed it with context features, pickup reward and
   target-set shaping.
-- **Rigor:** 82 unit tests (including statistics/reporting, masking,
-  diagnostics and static
+- **Rigor:** 94 unit tests (including statistics/reporting, masking,
+  diagnostics, M4-lite and static
   Unity↔Python spec parity checks), fixed seeds, separated training/evaluation
   seeds, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
   performance profiles and compute-matched comparisons; baselines (random,
@@ -166,6 +190,12 @@ Talking points:
   export); identified PPO/VDN stall and cycling failure modes, chokepoint cells
   and leftover-cargo hoarding, and quantified QMIX/VDN's better delivery
   balance (`benchmarks/DIAGNOSTICS.md`).
+- **Heterogeneity and dynamics (M4-lite):** added per-agent capacities/speeds
+  with fleet observation features and mixed-speed legality masks, plus
+  pre-sampled dynamic demand waves with pending-demand accounting and
+  arrival-aware diagnostics; verified default bit-identical parity; showed
+  QMIX stays robust (94–100% success) while PPO collapses on the combined
+  task (`benchmarks/M4_LITE.md`).
 
 Possible interview question to prepare for: *"Does the centralised critic help
 here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM
