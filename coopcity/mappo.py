@@ -42,6 +42,7 @@ class MAPPOConfig:
     centralized_critic: bool = True
     share_actor: bool = False
     max_grad_norm: float = 0.5
+    mask_actions: bool = False
 
 
 def _orthogonal(layer: nn.Linear, gain: float) -> nn.Linear:
@@ -99,6 +100,9 @@ class RolloutBuffer:
         self.rewards = np.zeros((steps, num_agents), dtype=np.float32)
         self.dones = np.zeros((steps, num_agents), dtype=np.float32)
         self.values = np.zeros((steps, num_agents), dtype=np.float32)
+        # Lazily allocated on the first masked ``add`` call: (T, N, n_actions).
+        self.action_masks: Optional[np.ndarray] = None
+        self._has_unmasked = False
         self.ptr = 0
 
     def reset(self) -> None:
@@ -113,6 +117,7 @@ class RolloutBuffer:
         rewards: np.ndarray,
         dones: np.ndarray,
         values: np.ndarray,
+        action_masks: Optional[np.ndarray] = None,
     ) -> None:
         if self.ptr >= self.steps:
             raise RuntimeError("rollout buffer is full")
@@ -124,6 +129,26 @@ class RolloutBuffer:
         self.rewards[t] = rewards
         self.dones[t] = dones
         self.values[t] = values
+        if action_masks is not None:
+            if self._has_unmasked:
+                raise ValueError("mixed masked and unmasked adds in one rollout")
+            masks = np.asarray(action_masks, dtype=bool)
+            if masks.ndim != 2 or masks.shape[0] != self.num_agents:
+                raise ValueError(
+                    f"action_masks shape {masks.shape} does not match "
+                    f"{self.num_agents} agents"
+                )
+            if self.action_masks is None:
+                self.action_masks = np.zeros(
+                    (self.steps, self.num_agents, masks.shape[1]), dtype=bool
+                )
+            elif masks.shape[1] != self.action_masks.shape[2]:
+                raise ValueError("action_masks width changed mid-buffer")
+            self.action_masks[t] = masks
+        else:
+            if self.action_masks is not None:
+                raise ValueError("mixed masked and unmasked adds in one rollout")
+            self._has_unmasked = True
         self.ptr += 1
 
     def compute_gae(
@@ -184,13 +209,29 @@ class MAPPO:
     # ------------------------------------------------------------------- acting
     @torch.no_grad()
     def act(
-        self, obs: np.ndarray, state: np.ndarray, deterministic: bool = False
+        self,
+        obs: np.ndarray,
+        state: np.ndarray,
+        deterministic: bool = False,
+        action_mask: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device)
         state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device)
         logits = torch.stack(
             [self._actor(i)(obs_t[i]) for i in range(self.cfg.num_agents)]
         )
+        if action_mask is not None:
+            mask_t = torch.as_tensor(
+                action_mask, dtype=torch.bool, device=self.device
+            )
+            if mask_t.shape != logits.shape:
+                raise ValueError(
+                    f"action_mask shape {tuple(mask_t.shape)} does not match "
+                    f"logits shape {tuple(logits.shape)}"
+                )
+            if not bool(mask_t.any(dim=-1).all()):
+                raise ValueError("every agent needs at least one legal action")
+            logits = logits.masked_fill(~mask_t, -1e9)
         dist = Categorical(logits=logits)
         if deterministic:
             actions = torch.argmax(logits, dim=-1)
@@ -222,6 +263,11 @@ class MAPPO:
         logp_flat = buffer.log_probs[:steps].reshape(steps * cfg.num_agents)
         adv_flat = advantages.reshape(steps * cfg.num_agents)
         agent_ids = np.tile(np.arange(cfg.num_agents), steps)
+        masks_flat = None
+        if buffer.action_masks is not None:
+            masks_flat = buffer.action_masks[:steps].reshape(
+                steps * cfg.num_agents, buffer.action_masks.shape[2]
+            )
 
         policy_losses: list[float] = []
         value_losses: list[float] = []
@@ -238,7 +284,13 @@ class MAPPO:
                     act_b = torch.as_tensor(actions_flat[mb], device=self.device)
                     old_logp_b = torch.as_tensor(logp_flat[mb], device=self.device)
                     adv_b = torch.as_tensor(adv_flat[mb], device=self.device)
-                    dist = Categorical(logits=self._actor(0)(obs_b))
+                    logits_b = self._actor(0)(obs_b)
+                    if masks_flat is not None:
+                        mask_b = torch.as_tensor(
+                            masks_flat[mb], dtype=torch.bool, device=self.device
+                        )
+                        logits_b = logits_b.masked_fill(~mask_b, -1e9)
+                    dist = Categorical(logits=logits_b)
                     logp = dist.log_prob(act_b)
                     ratio = torch.exp(logp - old_logp_b)
                     surrogate = torch.min(
@@ -266,6 +318,9 @@ class MAPPO:
                     agent_actions = actions_flat[mask]
                     agent_logp = logp_flat[mask]
                     agent_adv = adv_flat[mask]
+                    agent_masks = (
+                        masks_flat[mask] if masks_flat is not None else None
+                    )
                     indices = np.random.permutation(steps)
                     for start in range(0, len(indices), cfg.minibatch_size):
                         mb = indices[start : start + cfg.minibatch_size]
@@ -277,7 +332,13 @@ class MAPPO:
                             agent_logp[mb], device=self.device
                         )
                         adv_b = torch.as_tensor(agent_adv[mb], device=self.device)
-                        dist = Categorical(logits=self._actor(agent)(obs_b))
+                        logits_b = self._actor(agent)(obs_b)
+                        if agent_masks is not None:
+                            mask_b = torch.as_tensor(
+                                agent_masks[mb], dtype=torch.bool, device=self.device
+                            )
+                            logits_b = logits_b.masked_fill(~mask_b, -1e9)
+                        dist = Categorical(logits=logits_b)
                         logp = dist.log_prob(act_b)
                         ratio = torch.exp(logp - old_logp_b)
                         surrogate = torch.min(

@@ -19,6 +19,7 @@ import json
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -31,6 +32,7 @@ from .env import (
     city_preset_kwargs,
 )
 from .mappo import MAPPO, MAPPOConfig, RolloutBuffer
+from .masking import action_mask
 from .qmix import QMIX, QMIXConfig, QMIXReplayBuffer
 
 
@@ -102,9 +104,23 @@ def _episode_eval_record(total: float, info: dict) -> dict[str, float]:
 
 
 def evaluate_agent(
-    agent, env: CoopCityEnv, episodes: int, seed_base: int = 1000
+    agent,
+    env: CoopCityEnv,
+    episodes: int,
+    seed_base: int = 1000,
+    mask_actions: Optional[bool] = None,
 ) -> dict[str, float]:
-    """Deterministic (argmax) evaluation on held-out environment seeds."""
+    """Deterministic (argmax) evaluation on held-out environment seeds.
+
+    ``mask_actions`` selects conservative legality masking at evaluation time:
+    ``None`` follows the agent's own training configuration, ``True`` forces
+    masking (useful for evaluating an unmasked checkpoint post hoc) and
+    ``False`` disables it.
+    """
+    if mask_actions is None:
+        mask_actions = bool(
+            getattr(getattr(agent, "cfg", None), "mask_actions", False)
+        )
     results = []
     for ep in range(episodes):
         obs, state = env.reset(seed=seed_base + ep)
@@ -112,7 +128,12 @@ def evaluate_agent(
         done = False
         info: dict = {}
         while not done:
-            actions, _, _ = agent.act(obs, state, deterministic=True)
+            if mask_actions:
+                actions, _, _ = agent.act(
+                    obs, state, deterministic=True, action_mask=action_mask(env)
+                )
+            else:
+                actions, _, _ = agent.act(obs, state, deterministic=True)
             obs, state, rewards, dones, info = env.step(actions)
             total += float(rewards[0])
             done = bool(dones[0])
@@ -207,6 +228,7 @@ def train(args: argparse.Namespace) -> dict:
     env_cfg, eval_cfg = _env_pair(args, seed)
     env = CoopCityEnv(env_cfg)
     lr = float(args.lr) if getattr(args, "lr", None) is not None else 3e-4
+    mask_actions = bool(getattr(args, "mask_actions", False))
     cfg = MAPPOConfig(
         num_agents=env.num_agents,
         obs_dim=env.obs_dim,
@@ -223,6 +245,7 @@ def train(args: argparse.Namespace) -> dict:
         minibatch_size=args.minibatch_size,
         centralized_critic=(args.algo == "mappo"),
         share_actor=args.share_actor,
+        mask_actions=mask_actions,
     )
     agent = MAPPO(cfg, device=args.device)
     buffer = RolloutBuffer(cfg.rollout_steps, cfg.num_agents, cfg.obs_dim, cfg.state_dim)
@@ -247,9 +270,25 @@ def train(args: argparse.Namespace) -> dict:
 
     for update in range(1, args.updates + 1):
         for _ in range(cfg.rollout_steps):
-            actions, log_probs, values = agent.act(obs, state)
+            if mask_actions:
+                step_mask = action_mask(env)
+                actions, log_probs, values = agent.act(
+                    obs, state, action_mask=step_mask
+                )
+            else:
+                step_mask = None
+                actions, log_probs, values = agent.act(obs, state)
             next_obs, next_state, rewards, dones, info = env.step(actions)
-            buffer.add(obs, state, actions, log_probs, rewards, dones, values)
+            buffer.add(
+                obs,
+                state,
+                actions,
+                log_probs,
+                rewards,
+                dones,
+                values,
+                action_masks=step_mask,
+            )
             episode_return += float(rewards[0])
             obs, state = next_obs, next_state
             if dones[0]:
@@ -261,7 +300,12 @@ def train(args: argparse.Namespace) -> dict:
                 episode_return = 0.0
                 obs, state = env.reset()
 
-        _, _, last_values = agent.act(obs, state)
+        if mask_actions:
+            _, _, last_values = agent.act(
+                obs, state, action_mask=action_mask(env)
+            )
+        else:
+            _, _, last_values = agent.act(obs, state)
         losses = agent.update(buffer, last_values)
         buffer.reset()
 
@@ -276,7 +320,11 @@ def train(args: argparse.Namespace) -> dict:
 
         if args.eval_every > 0 and (update % args.eval_every == 0 or update == args.updates):
             evaluation = evaluate_agent(
-                agent, eval_env, args.eval_episodes, seed_base=1000
+                agent,
+                eval_env,
+                args.eval_episodes,
+                seed_base=1000,
+                mask_actions=mask_actions,
             )
             eval_history.append({"update": update, **evaluation})
             print(
@@ -338,6 +386,7 @@ def _train_value_based(args: argparse.Namespace) -> dict:
     env_cfg, eval_cfg = _env_pair(args, seed)
     env = CoopCityEnv(env_cfg)
     eval_env = CoopCityEnv(eval_cfg)
+    mask_actions = bool(getattr(args, "mask_actions", False))
     cfg = QMIXConfig(
         num_agents=env.num_agents,
         obs_dim=env.obs_dim,
@@ -360,6 +409,7 @@ def _train_value_based(args: argparse.Namespace) -> dict:
             getattr(args, "epsilon_anneal_steps", 50_000)
         ),
         vdn=(algo == "vdn"),
+        mask_actions=mask_actions,
     )
     agent = QMIX(cfg, device=device)
     buffer = QMIXReplayBuffer(
@@ -389,9 +439,16 @@ def _train_value_based(args: argparse.Namespace) -> dict:
         mean_qs: list[float] = []
         for _ in range(rollout_steps):
             agent.epsilon = agent.epsilon_at(total_steps)
-            actions, _, _ = agent.act(obs, state)
+            if mask_actions:
+                current_mask = action_mask(env)
+                actions, _, _ = agent.act(
+                    obs, state, action_mask=current_mask
+                )
+            else:
+                actions, _, _ = agent.act(obs, state)
             next_obs, next_state, rewards, dones, info = env.step(actions)
             done = bool(dones[0])
+            next_mask = action_mask(env) if mask_actions else None
             buffer.add(
                 obs,
                 state,
@@ -400,6 +457,7 @@ def _train_value_based(args: argparse.Namespace) -> dict:
                 next_obs,
                 next_state,
                 float(done),
+                next_action_mask=next_mask,
             )
             total_steps += 1
             episode_return += float(rewards[0])
@@ -436,7 +494,11 @@ def _train_value_based(args: argparse.Namespace) -> dict:
 
         if eval_every > 0 and (update % eval_every == 0 or update == updates):
             evaluation = evaluate_agent(
-                agent, eval_env, eval_episodes, seed_base=1000
+                agent,
+                eval_env,
+                eval_episodes,
+                seed_base=1000,
+                mask_actions=mask_actions,
             )
             eval_history.append({"update": update, **evaluation})
             print(
@@ -502,6 +564,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-context-features",
         action="store_true",
         help="ablate the four context flags and nearest-target offset entries",
+    )
+    p.add_argument(
+        "--mask-actions",
+        action="store_true",
+        help="constrain acting (and training) to conservative legal actions",
     )
     p.add_argument(
         "--preset",

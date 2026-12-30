@@ -3,11 +3,11 @@
 ## Status
 
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
-  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry, 64
-  tests, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
-  performance profiles, compute-matched comparisons and plots, plus completed
-  shaping, capacity/demand and grid/agent scaling sweeps (19 conditions,
-  `benchmarks/SWEEPS.md`).
+  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry,
+  action masking / legality study, 75 tests, 10-seed benchmarks with t and
+  bootstrap confidence intervals, IQM, performance profiles, compute-matched
+  comparisons and plots, plus completed shaping, capacity/demand and
+  grid/agent scaling sweeps (19 conditions, `benchmarks/SWEEPS.md`).
 - **M1 — Unity scene and manual play (implemented, needs first Unity open).**
   Procedural scene builder, ML-Agents agents, group rewards, HUD, YAML config.
 - **M2 — Unity ML-Agents training smoke test.** Run `mlagents-learn` for
@@ -95,6 +95,15 @@
    policies remain faster. Next: ablate each mechanism (reservations vs
    yielding) and test on larger maps where centralised planning becomes
    harder.
+7. **Action masking / legality study (done, 3 seeds).** A conservative
+   product-set legality mask (`coopcity/masking.py`) guarantees zero
+   blocked/invalid penalties when every truck picks a legal action. Test-time
+   masking alone is not a free win (MAPPO success 99.3% -> 96.0%, IPPO 84.7%
+   -> 58.0%, QMIX 99.3% -> 97.3%), and post-hoc masking breaks reservation
+   greedy's joint plan (14.03/100% -> 11.72/62%). Masked **training**
+   (`--mask-actions`) improves every method: MAPPO `13.12 ± 0.01` / 100%
+   success (37.5 steps), IPPO `13.34 ± 0.06` / 100%, QMIX `13.59 ± 0.19` /
+   99.3%, all with zero blocked/invalid events (`benchmarks/MASKING.md`).
 
 ## Resume / interview framing
 
@@ -119,7 +128,7 @@ Talking points:
   evaluation on held-out seeds; diagnosed the "policy collapses to staying"
   local optimum and fixed it with context features, pickup reward and
   target-set shaping.
-- **Rigor:** 64 unit tests (including statistics/reporting and static
+- **Rigor:** 75 unit tests (including statistics/reporting, masking and static
   Unity↔Python spec parity checks), fixed seeds, separated training/evaluation
   seeds, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
   performance profiles and compute-matched comparisons; baselines (random,
@@ -132,6 +141,11 @@ Talking points:
   features, capacity/demand and map/agent scaling (`benchmarks/SWEEPS.md`);
   shows context features are essential, capacity 2 is the default sweet spot,
   and QMIX's advantage over PPO grows with map size.
+- **Action masking:** implemented a product-set legality mask with proofs-as-
+  tests of zero penalty events across PPO/QMIX training and evaluation;
+  showed train-time masking beats post-hoc masking and that conservative
+  per-agent masks can break a centralised planner's joint plan
+  (`benchmarks/MASKING.md`).
 
 Possible interview question to prepare for: *"Does the centralised critic help
 here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM

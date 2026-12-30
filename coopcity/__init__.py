@@ -15,6 +15,7 @@ from .env import (
     make_lattice_map,
 )
 from .baselines import greedy_action, random_action, reservation_greedy_action
+from .masking import action_mask, mask_diagnostics, masked_actions, masked_policy
 
 __all__ = [
     "ACTION_NAMES",
@@ -32,4 +33,8 @@ __all__ = [
     "greedy_action",
     "random_action",
     "reservation_greedy_action",
+    "action_mask",
+    "masked_actions",
+    "masked_policy",
+    "mask_diagnostics",
 ]

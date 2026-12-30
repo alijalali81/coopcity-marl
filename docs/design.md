@@ -261,6 +261,44 @@ sweep conditions are compared on success, delivered fraction and steps as well
 as return. Reports are written to `benchmarks/SWEEPS.md`,
 `benchmarks/sweep_results.json` and `benchmarks/python_sweeps.png`.
 
+### Action masking and legality
+
+`coopcity/masking.py` adds a read-only legality layer over the unchanged
+6-action space:
+
+- `action_mask(env)` returns a boolean `(num_agents, 6)` matrix that is a
+  pure function of the current environment state.
+- Rules: stay (0) is always legal; a move (1–4) is legal only into an
+  in-bounds walkable cell not currently occupied by another truck; if two or
+  more trucks could enter the same currently-empty cell, only the
+  lowest-index adjacent truck keeps that move (all others are masked out);
+  interact (5) is legal only at a factory with `cargo < capacity` or at a shop
+  with `cargo > 0` and remaining demand > 0.
+- Product-set guarantee: if every truck chooses from its mask in the same
+  step, no blocked-move or invalid-action penalty occurs, regardless of the
+  seeded random movement-resolution order. The guarantee is conservative: a
+  jointly legal coordinated move can be rejected when a lower-index truck
+  could have entered the contested cell but chose to stay, and post-hoc
+  stay-fallback masking can therefore degrade a centralised planner such as
+  `reservation_greedy_action`.
+- Training integration: `--mask-actions` sets `MAPPOConfig.mask_actions` /
+  `QMIXConfig.mask_actions`. MAPPO/IPPO mask logits before sampling and in
+  every PPO update path (shared or per-agent actor), recording masks in the
+  rollout buffer and rejecting mixed masked/unmasked batches; QMIX/VDN apply
+  masked epsilon-greedy exploration and mask the next-action maximisation in
+  double-Q targets, storing next-state masks in replay. `evaluate_agent`
+  accepts an explicit `mask_actions` override (`None` follows the checkpoint
+  config). `masked_actions` / `masked_policy` provide a stay-fallback wrapper
+  for baselines.
+- The mask is Python-only research infrastructure: it does not change
+  dynamics, rewards, observations or the Unity action branch, and
+  `greedy_action` is deliberately unchanged to preserve `DeliveryAgent.Heuristic`
+  parity. `scripts/run_masking.py` reports unmasked vs test-time-masked vs
+  masked-trained policies and masked/unmasked baselines on the main protocol
+  (default task, seeds 0–2, 50 held-out episodes), writing
+  `benchmarks/MASKING.md`, `benchmarks/masking_results.json` and
+  `benchmarks/python_masking.png`.
+
 ### Benchmark statistics and reliability
 
 - `stats.py` implements dependency-free robust summaries used by

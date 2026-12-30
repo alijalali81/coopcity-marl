@@ -134,8 +134,13 @@ talking points).
 - `qmix.py`: compact PyTorch QMIX/VDN with per-agent Q-networks, monotonic
   hyper-network mixer (or additive VDN mixer), replay buffer, double-Q targets
   and target networks.
+- `masking.py`: read-only legality masks for the 6-action space
+  (`action_mask`, `masked_actions`, `mask_diagnostics`, `masked_policy`). The
+  conservative product-set mask guarantees zero blocked/invalid penalties when
+  every truck samples a legal action.
 - `train.py`: training and evaluation loop for MAPPO, IPPO, QMIX and VDN with
-  deterministic held-out evaluation, logging, checkpoints and learning curves.
+  deterministic held-out evaluation, logging, checkpoints and learning curves;
+  `--mask-actions` enables masked training for PPO and QMIX/VDN.
 - `stats.py`: dependency-free robust evaluation statistics — interquartile mean
   (IQM), percentile bootstrap CIs, probability of improvement, pairwise
   bootstrap differences, single-task performance profiles and
@@ -147,9 +152,13 @@ talking points).
   shaping, capacity/demand and grid/agent scaling suites; writes
   `benchmarks/SWEEPS.md`, `benchmarks/sweep_results.json` and
   `benchmarks/python_sweeps.png`.
+- `scripts/run_masking.py`: trains masked variants (9 runs) and compares
+  unmasked vs test-time mask vs masked training plus masked/unmasked
+  baselines; writes `benchmarks/MASKING.md`, `benchmarks/masking_results.json`
+  and `benchmarks/python_masking.png`.
 - `tests/`: unit tests (environment, city presets and context ablation,
-  MAPPO/IPPO, QMIX/VDN, statistics, benchmark and sweep reporting,
-  Python↔Unity spec parity).
+  MAPPO/IPPO, QMIX/VDN, action masking and the legality study, statistics,
+  benchmark and sweep reporting, Python↔Unity spec parity).
 
 **Committed research artifacts**
 
@@ -159,6 +168,8 @@ talking points).
 - `benchmarks/SWEEPS.md`, `benchmarks/sweep_results.json`,
   `benchmarks/python_sweeps.png` — staged shaping, capacity/demand and
   grid/agent scaling sweeps.
+- `benchmarks/MASKING.md`, `benchmarks/masking_results.json`,
+  `benchmarks/python_masking.png` — action-masking / legality study.
 
 ## Repository layout
 
@@ -217,7 +228,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (64 tests, ~5 s on CPU).
+# Run the test suite (75 tests, ~8 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -248,6 +259,10 @@ bash scripts/run_all.sh
 # Train sweep conditions (resumable; 8 parallel jobs) and rebuild sweep report.
 python3 scripts/run_sweeps.py run --suite all --jobs 8
 python3 scripts/run_sweeps.py report
+
+# Train masked variants (resumable; 8 parallel jobs) and rebuild masking report.
+python3 scripts/run_masking.py run --jobs 8
+python3 scripts/run_masking.py report
 
 # Render the demo video/GIF/poster into docs/media/ (needs ffmpeg; ~30 s).
 # Uses runs/mappo_seed0/checkpoint.pt when present, else the greedy rule.
@@ -646,6 +661,52 @@ the IQM is undefined and shown as `-`; in JSON it is `null`.)
   on 31.3% and IPPO on 10.0% of episodes (high 3-seed variance), far below the
   reservation planner (100%, return `22.27`). QMIX was not trained at `xlarge`.
 
+### Action masking and legality study
+
+`coopcity/masking.py` builds a conservative product-set legality mask from the
+read-only environment state: stay is always legal; moves are legal only into
+in-bounds walkable cells not currently occupied; if several trucks could enter
+the same empty cell only the lowest-index truck keeps that move; interact is
+legal only at a factory with spare capacity or at a shop with cargo and
+remaining demand. If every truck samples a legal action, blocked-move and
+invalid-interaction penalties are zero regardless of random move-resolution
+order. The mask is Python-only and does not change dynamics, rewards or the
+Unity contract.
+
+`scripts/run_masking.py` compares three modes for MAPPO/IPPO/QMIX on the
+default task (1,500 updates × 256 steps, 3 seeds, 50 held-out episodes):
+unmasked main checkpoints, the same checkpoints with test-time masking, and
+checkpoints **trained** with masked sampling/updates (`--mask-actions`). Full
+tables are in [`benchmarks/MASKING.md`](benchmarks/MASKING.md) and
+[`benchmarks/masking_results.json`](benchmarks/masking_results.json).
+
+![Action masking study](benchmarks/python_masking.png)
+
+| Policy | Unmasked return / success | Test-time mask only | Masked training | Blocked / invalid (masked) |
+|---|---:|---:|---:|---:|
+| MAPPO | `12.70` / 99.3% | `12.70` / 96.0% | **`13.12 ± 0.01` / 100%** | 0.00 / 0.00 |
+| IPPO | `11.12` / 84.7% | `10.44` / 58.0% | **`13.34 ± 0.06` / 100%** | 0.00 / 0.00 |
+| QMIX | `13.07` / 99.3% | `13.09` / 97.3% | **`13.59 ± 0.19` / 99.3%** | 0.00 / 0.00 |
+
+- **Train with the mask, don't just bolt it on.** Test-time masking alone is
+  not a free win: it preserves MAPPO's return but drops success from 99.3% to
+  96.0% (IPPO 84.7% → 58.0%) because the conservative mask overrides some good
+  moves, while QMIX is nearly unchanged. Masked training improves every method:
+  IPPO gains `+2.22` return and `+15.3` points of success, MAPPO gains `+0.42`
+  return and reaches 100% success in fewer steps (50.6 → 37.5), and QMIX gains
+  `+0.52` return with zero penalty events. All masked-training runs record
+  zero blocked moves and zero invalid interactions.
+- **The mask over-masks joint planners.** Post-hoc stay-fallback masking hurts
+  `reservation_greedy_action` badly (return `14.03` / 100% → `11.72` / 62%)
+  because its globally collision-free plan is broken when a move into a cell
+  that a lower-index truck *could* have entered is rejected while that truck
+  stays. Greedy is almost unchanged (`10.58` → `10.27`); random avoids
+  penalties (`−4.67` → `−1.33`) but still never succeeds. This is the cost of a
+  distributed product-set guarantee versus a centralised joint plan.
+- **Three seeds.** Learned masking comparisons use seeds 0–2, so the intervals
+  in `MASKING.md` are wide; run `--seeds`-extended variants before making
+  fine-grained significance claims.
+
 ## Unity ML-Agents training
 
 `config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO:
@@ -704,7 +765,10 @@ claiming a Unity benchmark.
 | Manual play | simple greedy (`greedy_action`) | `DeliveryAgent.Heuristic` | same simple greedy rule |
 
 The Python-only `reservation_greedy_action` baseline is not mirrored in Unity;
-it is a centralised benchmark planner, not the manual-play heuristic.
+it is a centralised benchmark planner, not the manual-play heuristic. The
+Python-only legality mask (`coopcity/masking.py`, `--mask-actions`) is a
+training/evaluation wrapper and is not part of the Unity action branch;
+`greedy_action` is unchanged so `DeliveryAgent.Heuristic` parity holds.
 
 The Python twin is the executable specification and is covered by tests. The
 Unity project follows the same contract but could not be compiled or run in the
@@ -716,7 +780,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **64 tests pass** (~5 s on CPU).
+Current status: **75 tests pass** (~8 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -744,6 +808,13 @@ Current status: **64 tests pass** (~5 s on CPU).
   ablation equivalence and zeros, sweep condition definitions/reuse/paths, CLI
   args reaching the environment config, strict JSON sanitising, markdown/plot
   reporting and a real-checkpoint sweep evaluation on the `small` preset.
+- `tests/test_masking.py` — conservative mask legality under all-random
+  masked play (zero blocked/invalid events), mask helpers and diagnostics,
+  masked MAPPO/IPPO/QMIX buffer/update paths (including shared actor and mixed
+  masked/unmasked buffer validation), masked epsilon-greedy and double-Q
+  targets, and `--mask-actions` trainer smoke tests.
+- `tests/test_masking_study.py` — masking study evaluation helper, baseline
+  masking interventions, strict JSON and report/plot generation.
 - `tests/test_env.py` also covers coordination telemetry accounting (per-agent
   deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
@@ -821,6 +892,10 @@ Core references:
 - **Coordination telemetry is Python-only.** Redundant-visit, blocked-move and
   delivery-imbalance metrics are computed in the Python twin's evaluation; the
   Unity C# runtime does not yet emit matching counters.
+- **Action masking is conservative and Python-only.** The distributed
+  product-set mask guarantees zero penalties but rejects some jointly legal
+  moves (it hurts reservation greedy under post-hoc masking), and Unity does
+  not apply it; its measured gains are on 3 training seeds in the Python twin.
 - **Reward shaping.** Shaping and pickup rewards were chosen after diagnosing
   the stay-still local optimum. The shaping/context ablation in
   [`benchmarks/SWEEPS.md`](benchmarks/SWEEPS.md) shows the context features and
@@ -845,7 +920,8 @@ and likely interview questions. A concise description you can adapt:
 > coordination telemetry (blocked moves, redundant shop visits, delivery
 > imbalance); and built a reproducible 10-seed benchmark with t and bootstrap
 > confidence intervals, IQM, performance profiles, compute-matched comparisons,
-> random/greedy/reservation-greedy baselines, 64 unit tests and plots.
+> random/greedy/reservation-greedy baselines, action-masking study, 75 unit
+> tests and plots.
 
 ## License
 

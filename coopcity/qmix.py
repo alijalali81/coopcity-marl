@@ -45,6 +45,7 @@ class QMIXConfig:
     epsilon_anneal_steps: int = 50_000
     max_grad_norm: float = 10.0
     vdn: bool = False
+    mask_actions: bool = False
 
 
 def _orthogonal(layer: nn.Linear, gain: float) -> nn.Linear:
@@ -156,6 +157,9 @@ class QMIXReplayBuffer:
         )
         self.next_state = np.zeros((capacity, state_dim), dtype=np.float32)
         self.dones = np.zeros(capacity, dtype=np.float32)
+        # Lazily allocated when masked transitions are stored.
+        self.next_action_masks: Optional[np.ndarray] = None
+        self._has_unmasked = False
         self.ptr = 0
         self.size = 0
 
@@ -171,6 +175,7 @@ class QMIXReplayBuffer:
         next_obs: np.ndarray,
         next_state: np.ndarray,
         done: float,
+        next_action_mask: Optional[np.ndarray] = None,
     ) -> None:
         i = self.ptr
         self.obs[i] = obs
@@ -180,6 +185,27 @@ class QMIXReplayBuffer:
         self.next_obs[i] = next_obs
         self.next_state[i] = next_state
         self.dones[i] = float(done)
+        if next_action_mask is not None:
+            if self._has_unmasked:
+                raise ValueError("mixed masked and unmasked adds in one buffer")
+            masks = np.asarray(next_action_mask, dtype=bool)
+            if masks.ndim != 2 or masks.shape[0] != self.num_agents:
+                raise ValueError(
+                    f"next_action_mask shape {masks.shape} does not match "
+                    f"{self.num_agents} agents"
+                )
+            if self.next_action_masks is None:
+                self.next_action_masks = np.zeros(
+                    (self.capacity, self.num_agents, masks.shape[1]),
+                    dtype=bool,
+                )
+            elif masks.shape[1] != self.next_action_masks.shape[2]:
+                raise ValueError("next_action_mask width changed mid-buffer")
+            self.next_action_masks[i] = masks
+        else:
+            if self.next_action_masks is not None:
+                raise ValueError("mixed masked and unmasked adds in one buffer")
+            self._has_unmasked = True
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
@@ -192,7 +218,7 @@ class QMIXReplayBuffer:
             indices = np.random.randint(0, self.size, size=batch_size)
         else:
             indices = rng.integers(0, self.size, size=batch_size)
-        return {
+        batch = {
             "obs": self.obs[indices],
             "state": self.state[indices],
             "actions": self.actions[indices],
@@ -201,6 +227,9 @@ class QMIXReplayBuffer:
             "next_state": self.next_state[indices],
             "dones": self.dones[indices],
         }
+        if self.next_action_masks is not None:
+            batch["next_action_mask"] = self.next_action_masks[indices]
+        return batch
 
 
 class QMIX:
@@ -257,19 +286,43 @@ class QMIX:
     # ------------------------------------------------------------------- acting
     @torch.no_grad()
     def act(
-        self, obs: np.ndarray, state: np.ndarray, deterministic: bool = False
+        self,
+        obs: np.ndarray,
+        state: np.ndarray,
+        deterministic: bool = False,
+        action_mask: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device)
         if obs_t.ndim == 2:
             obs_t = obs_t.unsqueeze(0)
         q_values = self._q_values(obs_t)[0]  # (num_agents, n_actions)
+        mask_np: Optional[np.ndarray] = None
+        if action_mask is not None:
+            mask_np = np.asarray(action_mask, dtype=bool)
+            if mask_np.shape != (self.cfg.num_agents, self.cfg.n_actions):
+                raise ValueError(
+                    f"action_mask shape {mask_np.shape} does not match "
+                    f"({self.cfg.num_agents}, {self.cfg.n_actions})"
+                )
+            if not bool(mask_np.any(axis=1).all()):
+                raise ValueError("every agent needs at least one legal action")
+            mask_t = torch.as_tensor(
+                mask_np, dtype=torch.bool, device=self.device
+            )
+            q_values = q_values.masked_fill(~mask_t, -1e9)
         actions = torch.argmax(q_values, dim=-1).cpu().numpy().astype(np.int64)
         if not deterministic:
             explore = np.random.random(self.cfg.num_agents) < self.epsilon
             if np.any(explore):
-                random_actions = np.random.randint(
-                    0, self.cfg.n_actions, size=self.cfg.num_agents
-                )
+                if mask_np is None:
+                    random_actions = np.random.randint(
+                        0, self.cfg.n_actions, size=self.cfg.num_agents
+                    )
+                else:
+                    random_actions = actions.copy()
+                    for i in np.flatnonzero(explore):
+                        legal = np.flatnonzero(mask_np[i])
+                        random_actions[i] = int(np.random.choice(legal))
                 actions = np.where(explore, random_actions, actions)
         log_probs = np.zeros(self.cfg.num_agents, dtype=np.float32)
         values = np.zeros(self.cfg.num_agents, dtype=np.float32)
@@ -302,6 +355,16 @@ class QMIX:
             # Double-Q: online agents select the next joint action, target
             # networks evaluate it, and the target mixer produces Q_tot.
             next_online = self._q_values(next_obs, target=False)
+            if batch.get("next_action_mask") is not None:
+                next_mask = torch.as_tensor(
+                    batch["next_action_mask"], dtype=torch.bool, device=self.device
+                )
+                if next_mask.shape != next_online.shape:
+                    raise ValueError(
+                        f"next_action_mask shape {tuple(next_mask.shape)} does "
+                        f"not match Q-values {tuple(next_online.shape)}"
+                    )
+                next_online = next_online.masked_fill(~next_mask, -1e9)
             next_actions = next_online.argmax(dim=2, keepdim=True)
             next_target = self._q_values(next_obs, target=True)
             next_chosen = next_target.gather(2, next_actions).squeeze(2)
