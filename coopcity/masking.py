@@ -23,8 +23,16 @@ movement-resolution order. Two rules enforce this:
    lowest-index truck keeps that move; the others have it masked out. Without
    this tie-break, two legal moves could target the same cell and one would
    be blocked.
+3. With heterogeneous speeds, a move's *full* straight-line path (up to the
+   truck's speed, ignoring occupied cells) is considered. A higher-index
+   truck's move is masked if its first target lies on any lower-index truck's
+   possible path, or if its own possible path crosses a lower-index truck's
+   first target. A truck partially blocked on a later cell simply stops there
+   without a penalty, so only first-step targets need to be kept disjoint from
+   every other truck's possible path.
 
-Staying (action 0) is always safe and always legal.
+Staying (action 0) is always safe and always legal. When all speeds are 1 the
+rules reduce exactly to the conservative single-cell mask.
 
 The mask is a pure function of the read-only environment state; it does not
 change environment dynamics, rewards, or the Unity parity contract.
@@ -53,31 +61,49 @@ def action_mask(env: CoopCityEnv) -> np.ndarray:
         (int(env.agent_pos[j][0]), int(env.agent_pos[j][1]))
         for j in range(n_agents)
     }
-    # Empty walkable cells that adjacent trucks could enter; records of
-    # (agent index, action) are resolved in favour of the lowest agent index.
-    contested: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    # Candidate moves claimed by lower-index trucks: their first targets and
+    # their full straight-line paths (used for heterogeneous-speed safety).
+    lower_first_targets: set[tuple[int, int]] = set()
+    lower_paths: set[tuple[int, int]] = set()
     for i in range(n_agents):
         r, c = int(env.agent_pos[i][0]), int(env.agent_pos[i][1])
         # Stay is always accepted without penalty.
         mask[i, 0] = True
+        speed = max(1, int(env.speeds[i]))
+        candidates: list[tuple[int, list[tuple[int, int]]]] = []
         for action in range(1, 5):
             dr, dc = MOVE_DELTAS[action]
-            target = (r + int(dr), c + int(dc))
-            if env.is_walkable(target) and target not in occupied:
-                contested.setdefault(target, []).append((i, action))
+            path: list[tuple[int, int]] = []
+            cell = (r, c)
+            for _ in range(speed):
+                cell = (cell[0] + int(dr), cell[1] + int(dc))
+                if not env.is_walkable(cell):
+                    break
+                path.append(cell)
+            if not path:
+                continue
+            first = path[0]
+            if first in occupied:
+                continue
+            if first in lower_paths or any(
+                step in lower_first_targets for step in path
+            ):
+                continue
+            candidates.append((action, path))
+            mask[i, action] = True
+        for _action, path in candidates:
+            lower_first_targets.add(path[0])
+            lower_paths.update(path)
         pos = (r, c)
         can_interact = False
         if pos in env.factories:
-            can_interact = int(env.cargo[i]) < int(env.cfg.capacity)
+            can_interact = int(env.cargo[i]) < int(env.capacities[i])
         elif pos in env.shops:
             shop_index = env.shops.index(pos)
             can_interact = (
                 int(env.cargo[i]) > 0 and int(env.demand[shop_index]) > 0
             )
         mask[i, 5] = can_interact
-    for claim in contested.values():
-        agent_index, action = min(claim)
-        mask[agent_index, action] = True
     return mask
 
 

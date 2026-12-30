@@ -148,7 +148,7 @@ def _reservation_targets(
         return options
 
     for i in sorted(empty, key=lambda i: (min(d for d, _ in factory_options(i)), i)):
-        if pos[i] in env.factories and cargo[i] < env.cfg.capacity:
+        if pos[i] in env.factories and cargo[i] < int(env.capacities[i]):
             targets[i] = pos[i]
             reserved_factory.add(env.factories.index(pos[i]))
             continue
@@ -233,7 +233,7 @@ def reservation_greedy_action(env: CoopCityEnv) -> np.ndarray:
                     INTERACT if cargo[i] > 0 and demand[shop_index] > 0 else STAY
                 )
             elif cur in env.factories:
-                actions[i] = INTERACT if cargo[i] < env.cfg.capacity else STAY
+                actions[i] = INTERACT if cargo[i] < int(env.capacities[i]) else STAY
             final[i] = cur
             continue
 

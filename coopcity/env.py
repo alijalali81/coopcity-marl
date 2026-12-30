@@ -164,6 +164,20 @@ class CityConfig:
     # offset entries (indices 3-8), matching the information of the earlier
     # 29-float observation while keeping the network input width fixed.
     context_features: bool = True
+    # M4-lite research knobs. Empty tuples mean homogeneous defaults: every
+    # truck has ``capacity`` and moves one cell per step. Supplying a per-agent
+    # tuple enables heterogeneous fleets and appends two fleet features to the
+    # observation (own capacity / max capacity, own speed / max speed).
+    agent_capacities: tuple[int, ...] = ()
+    agent_speeds: tuple[int, ...] = ()
+    # M4-lite dynamic demand: every ``demand_arrival_interval`` steps, for
+    # ``demand_arrival_waves`` waves, add a random total in
+    # [``demand_arrival_min``, ``demand_arrival_max``] crates distributed
+    # uniformly at random across shops. Zero waves keeps demand static.
+    demand_arrival_interval: int = 0
+    demand_arrival_waves: int = 0
+    demand_arrival_min: int = 1
+    demand_arrival_max: int = 2
 
     def __post_init__(self) -> None:
         if len(self.starts) < self.num_agents:
@@ -174,6 +188,51 @@ class CityConfig:
             raise ValueError("capacity must be >= 1")
         if self.max_steps < 1:
             raise ValueError("max_steps must be >= 1")
+        if self.agent_capacities:
+            if len(self.agent_capacities) != self.num_agents:
+                raise ValueError(
+                    "agent_capacities must be empty or have num_agents entries"
+                )
+            if any(int(value) < 1 for value in self.agent_capacities):
+                raise ValueError("agent_capacities entries must be >= 1")
+        if self.agent_speeds:
+            if len(self.agent_speeds) != self.num_agents:
+                raise ValueError(
+                    "agent_speeds must be empty or have num_agents entries"
+                )
+            if any(int(value) < 1 for value in self.agent_speeds):
+                raise ValueError("agent_speeds entries must be >= 1")
+        if self.demand_arrival_waves < 0:
+            raise ValueError("demand_arrival_waves must be >= 0")
+        if self.demand_arrival_interval < 0:
+            raise ValueError("demand_arrival_interval must be >= 0")
+        if (
+            self.demand_arrival_min < 0
+            or self.demand_arrival_max < self.demand_arrival_min
+        ):
+            raise ValueError(
+                "demand arrivals require 0 <= min <= max"
+            )
+        if self.demand_arrival_waves > 0:
+            if self.demand_arrival_interval < 1:
+                raise ValueError(
+                    "demand_arrival_interval must be >= 1 when waves > 0"
+                )
+            if self.demand_arrival_max < 1:
+                raise ValueError(
+                    "demand_arrival_max must be >= 1 when waves > 0"
+                )
+            if (
+                self.demand_arrival_waves * self.demand_arrival_interval
+                >= self.max_steps
+            ):
+                raise ValueError(
+                    "last demand arrival must occur before max_steps"
+                )
+        elif self.demand_arrival_interval != 0:
+            raise ValueError(
+                "demand_arrival_interval requires demand_arrival_waves > 0"
+            )
 
 
 class CoopCityEnv:
@@ -189,6 +248,25 @@ class CoopCityEnv:
         self.factories = tuple(self.cfg.factories)
         self.shops = tuple(self.cfg.shops)
         self.num_agents = self.cfg.num_agents
+        if self.cfg.agent_capacities:
+            self.capacities = np.asarray(
+                self.cfg.agent_capacities, dtype=np.int64
+            )
+        else:
+            self.capacities = np.full(
+                self.num_agents, int(self.cfg.capacity), dtype=np.int64
+            )
+        if self.cfg.agent_speeds:
+            self.speeds = np.asarray(self.cfg.agent_speeds, dtype=np.int64)
+        else:
+            self.speeds = np.ones(self.num_agents, dtype=np.int64)
+        # Extra observation features are enabled only when a heterogeneous
+        # fleet tuple is supplied, so the default observation stays 35 floats.
+        self.fleet_features = bool(
+            self.cfg.agent_capacities or self.cfg.agent_speeds
+        )
+        self.max_capacity = int(self.capacities.max())
+        self.max_speed = int(self.speeds.max())
 
         # Validate entities and starts.
         for cell in (*self.factories, *self.shops, *self.cfg.starts):
@@ -197,13 +275,23 @@ class CoopCityEnv:
 
         self.obs_dim = self._observation_size()
         self.state_dim = self.num_agents * self.obs_dim + len(self.shops) + 1
-        self.max_demand = self.cfg.shop_demand_max
+        # A shop can receive every arrival crate in the worst case; normalise
+        # observations by that bound so the default value is unchanged.
+        self.max_demand = int(self.cfg.shop_demand_max) + (
+            int(self.cfg.demand_arrival_waves)
+            * max(0, int(self.cfg.demand_arrival_max))
+            if self.cfg.demand_arrival_waves > 0
+            else 0
+        )
 
         self._rng = np.random.default_rng(self.cfg.seed)
         self.agent_pos = np.zeros((self.num_agents, 2), dtype=np.int64)
         self.cargo = np.zeros(self.num_agents, dtype=np.int64)
         self.demand = np.zeros(len(self.shops), dtype=np.int64)
         self.initial_demand = 0
+        self._arrival_schedule = np.zeros((0, len(self.shops)), dtype=np.int64)
+        self._next_arrival_wave = 0
+        self._pending_demand = 0
         self.step_count = 0
         self.done = False
         self._episode = 0
@@ -240,8 +328,16 @@ class CoopCityEnv:
     def _observation_size(self) -> int:
         # own row/col/cargo, four context flags, nearest-target offset,
         # factory offsets, shop offsets+demand, other-agent offsets+cargo,
-        # step fraction and remaining-demand fraction.
-        return 9 + 2 * len(self.factories) + 3 * len(self.shops) + 3 * (self.num_agents - 1) + 2
+        # step fraction, remaining-demand fraction, and (only for a
+        # heterogeneous fleet config) own capacity/speed fractions.
+        base = (
+            9
+            + 2 * len(self.factories)
+            + 3 * len(self.shops)
+            + 3 * (self.num_agents - 1)
+            + 2
+        )
+        return base + (2 if self.fleet_features else 0)
 
     def observation(self, agent_index: int) -> np.ndarray:
         r, c = int(self.agent_pos[agent_index][0]), int(self.agent_pos[agent_index][1])
@@ -251,7 +347,7 @@ class CoopCityEnv:
         at_factory = pos in self.factories
         shop_index = self._shop_index(pos)
         at_shop = shop_index >= 0
-        can_pickup = at_factory and self.cargo[agent_index] < self.cfg.capacity
+        can_pickup = at_factory and self.cargo[agent_index] < self.capacities[agent_index]
         can_deliver = (
             at_shop
             and self.cargo[agent_index] > 0
@@ -277,7 +373,7 @@ class CoopCityEnv:
         parts: list[float] = [
             r / denom_r,
             c / denom_c,
-            self.cargo[agent_index] / self.cfg.capacity,
+            self.cargo[agent_index] / self.capacities[agent_index],
             *context,
         ]
         for fr, fc in self.factories:
@@ -298,11 +394,18 @@ class CoopCityEnv:
                 (
                     (orow - r) / denom_r,
                     (ocol - c) / denom_c,
-                    self.cargo[j] / self.cfg.capacity,
+                    self.cargo[j] / self.capacities[j],
                 )
             )
         parts.append(self.step_count / self.cfg.max_steps)
         parts.append(self.remaining_demand / max(self.initial_demand, 1))
+        if self.fleet_features:
+            parts.append(
+                float(self.capacities[agent_index]) / max(self.max_capacity, 1)
+            )
+            parts.append(
+                float(self.speeds[agent_index]) / max(self.max_speed, 1)
+            )
         return np.asarray(parts, dtype=np.float32)
 
     def observations(self) -> np.ndarray:
@@ -319,7 +422,43 @@ class CoopCityEnv:
 
     @property
     def remaining_demand(self) -> int:
+        """Active plus not-yet-arrived demand (equal to active by default)."""
+        return int(self.demand.sum()) + int(self._pending_demand)
+
+    @property
+    def active_demand(self) -> int:
+        """Demand currently visible at shops."""
         return int(self.demand.sum())
+
+    @property
+    def pending_demand(self) -> int:
+        """Crates scheduled to arrive in future waves."""
+        return int(self._pending_demand)
+
+    @property
+    def arrival_waves_seen(self) -> int:
+        """Number of dynamic-demand waves that have arrived so far."""
+        return int(self._next_arrival_wave)
+
+    def _sample_arrival_schedule(self) -> np.ndarray:
+        """Pre-sample each wave's crate counts per shop from the RNG."""
+        waves = int(self.cfg.demand_arrival_waves)
+        schedule = np.zeros((waves, len(self.shops)), dtype=np.int64)
+        for wave in range(waves):
+            total = int(
+                self._rng.integers(
+                    int(self.cfg.demand_arrival_min),
+                    int(self.cfg.demand_arrival_max) + 1,
+                )
+            )
+            if total > 0:
+                picks = self._rng.integers(
+                    0, len(self.shops), size=total, dtype=np.int64
+                )
+                schedule[wave] = np.bincount(
+                    picks, minlength=len(self.shops)
+                )
+        return schedule
 
     # ------------------------------------------------------------------ episodes
     def reset(self, seed: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
@@ -332,7 +471,16 @@ class CoopCityEnv:
             size=len(self.shops),
             dtype=np.int64,
         )
-        self.initial_demand = int(self.demand.sum())
+        if self.cfg.demand_arrival_waves > 0:
+            self._arrival_schedule = self._sample_arrival_schedule()
+            self._pending_demand = int(self._arrival_schedule.sum())
+        else:
+            self._arrival_schedule = np.zeros(
+                (0, len(self.shops)), dtype=np.int64
+            )
+            self._pending_demand = 0
+        self._next_arrival_wave = 0
+        self.initial_demand = int(self.demand.sum()) + int(self._pending_demand)
         self.agent_pos = np.asarray(self.cfg.starts[: self.num_agents], dtype=np.int64)
         self.cargo = np.zeros(self.num_agents, dtype=np.int64)
         self.step_count = 0
@@ -384,6 +532,7 @@ class CoopCityEnv:
         invalid = 0
         redundant_shop_visits = 0
         delivered_by_agent = np.zeros(self.num_agents, dtype=np.int64)
+        delivered_by_shop = np.zeros(len(self.shops), dtype=np.int64)
 
         # Shaping uses the target set that was relevant *before* the action,
         # so picking up or delivering does not itself create a potential jump.
@@ -410,16 +559,30 @@ class CoopCityEnv:
             i = moving[int(order_index)]
             delta = MOVE_DELTAS[int(actions[i])]
             old_cell = (int(self.agent_pos[i][0]), int(self.agent_pos[i][1]))
-            target = (old_cell[0] + int(delta[0]), old_cell[1] + int(delta[1]))
-            if self.is_walkable(target) and target not in occupied:
-                occupied.discard(old_cell)
+            current = old_cell
+            moves_made = 0
+            # A speed-s truck advances up to s cells in one straight line and
+            # stops before the first wall/occupied cell. A move is penalised
+            # only when no cell at all can be entered (identical to the
+            # one-cell rule when speeds are all 1).
+            for _ in range(int(self.speeds[i])):
+                target = (
+                    current[0] + int(delta[0]),
+                    current[1] + int(delta[1]),
+                )
+                if not self.is_walkable(target) or target in occupied:
+                    break
+                occupied.discard(current)
                 occupied.add(target)
-                self.agent_pos[i] = target
+                current = target
+                moves_made += 1
                 # Count entries onto a shop that no longer has any demand
                 # (before interactions are resolved).
                 shop_index = self._shop_index(target)
                 if shop_index >= 0 and int(self.demand[shop_index]) == 0:
                     redundant_shop_visits += 1
+            if moves_made > 0:
+                self.agent_pos[i] = current
             else:
                 blocked += 1
                 team_reward -= self.cfg.invalid_penalty
@@ -430,7 +593,7 @@ class CoopCityEnv:
             pos = (int(self.agent_pos[i][0]), int(self.agent_pos[i][1]))
             if action == 5:
                 if pos in self.factories:
-                    if self.cargo[i] < self.cfg.capacity:
+                    if self.cargo[i] < self.capacities[i]:
                         self.cargo[i] += 1
                         team_reward += self.cfg.pickup_reward
                     else:
@@ -446,6 +609,7 @@ class CoopCityEnv:
                         self.demand[shop_index] -= amount
                         delivered += amount
                         delivered_by_agent[i] += amount
+                        delivered_by_shop[shop_index] += amount
                         team_reward += self.cfg.delivery_reward * amount
                     else:
                         invalid += 1
@@ -455,6 +619,22 @@ class CoopCityEnv:
                     team_reward -= self.cfg.invalid_penalty
             elif action < 0 or action >= NUM_ACTIONS:
                 raise ValueError(f"invalid action {action}")
+
+        # Dynamic demand arrivals happen after deliveries at the same step.
+        next_step = self.step_count + 1
+        arrived = 0
+        if (
+            self.cfg.demand_arrival_waves > 0
+            and self._next_arrival_wave < int(self.cfg.demand_arrival_waves)
+            and next_step
+            == (self._next_arrival_wave + 1)
+            * int(self.cfg.demand_arrival_interval)
+        ):
+            wave = self._arrival_schedule[self._next_arrival_wave]
+            self.demand += wave
+            self._pending_demand -= int(wave.sum())
+            self._next_arrival_wave += 1
+            arrived = int(wave.sum())
 
         # Distance shaping toward the pre-action target set, shared by the team.
         if self.cfg.shaping_coef:
@@ -472,7 +652,7 @@ class CoopCityEnv:
         # Time cost, applied once per agent per environment step.
         team_reward -= self.cfg.step_penalty * self.num_agents
 
-        self.step_count += 1
+        self.step_count = next_step
         self.delivered_by_agent += delivered_by_agent
         self.blocked_moves += blocked
         self.invalid_actions += invalid
@@ -499,6 +679,13 @@ class CoopCityEnv:
             "demand": self.demand.copy(),
             "delivered_by_agent": delivered_by_agent.copy(),
             "episode_delivered_by_agent": self.delivered_by_agent.copy(),
+            "delivered_by_shop": delivered_by_shop.copy(),
+            "active_demand": self.active_demand,
+            "pending_demand": self.pending_demand,
+            "arrived": arrived,
+            "arrival_waves_seen": int(self._next_arrival_wave),
+            "capacities": self.capacities.copy(),
+            "speeds": self.speeds.copy(),
             "blocked_moves": self.blocked_moves,
             "invalid_actions": self.invalid_actions,
             "episode_redundant_shop_visits": self.redundant_shop_visits,

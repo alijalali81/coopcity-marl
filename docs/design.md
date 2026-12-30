@@ -261,6 +261,60 @@ sweep conditions are compared on success, delivered fraction and steps as well
 as return. Reports are written to `benchmarks/SWEEPS.md`,
 `benchmarks/sweep_results.json` and `benchmarks/python_sweeps.png`.
 
+### Heterogeneous fleets and dynamic demand (M4-lite)
+
+Two Python-twin research knobs extend the task beyond the static homogeneous
+fleet while keeping the default 12x12 configuration bit-identical (same
+`DEFAULT_MAP`, 35-float observation, 110-float global state, rewards, and
+Unity contract):
+
+- **Heterogeneous fleet** (`CityConfig.agent_capacities`,
+  `CityConfig.agent_speeds`; CLI `--agent-capacities`, `--agent-speeds`):
+  empty tuples preserve the homogeneous defaults (every truck has
+  `capacity` and speed 1). Supplying per-agent tuples enables a fleet where
+  each truck has its own pickup capacity and straight-line speed. A move
+  action advances a truck up to its speed in the chosen direction; it stops
+  before the first wall, out-of-bounds cell, or currently occupied cell.
+  Only a move that enters no cell at all is penalised as blocked (identical
+  to the one-cell rule when all speeds are 1). Cargo observations normalise
+  each truck's load by its own capacity. Two observation features are
+  appended: `own_capacity / max_capacity` and `own_speed / max_speed`, so a
+  heterogeneous default-layout fleet has a 37-float observation per truck
+  and a 116-float global state (for 3 trucks). The conservative
+  `action_mask` is extended accordingly: a higher-index truck's move is
+  masked if its first target lies anywhere on a lower-index truck's possible
+  straight-line path, or if its own possible path crosses a lower-index
+  truck's first target. This keeps the zero-penalty product-set guarantee for
+  mixed speeds while staying conservative.
+- **Dynamic demand** (`CityConfig.demand_arrival_interval`,
+  `demand_arrival_waves`, `demand_arrival_min`, `demand_arrival_max`; CLI
+  `--demand-arrival-*`): zero waves preserves static demand. With waves > 0,
+  the total crates for each additional wave are pre-sampled at reset,
+  uniformly between min and max, and distributed uniformly at random across
+  shops. A wave arrives after the interactions of step
+  `wave_index * interval` (the last arrival must occur before `max_steps`).
+  `initial_demand` and `remaining_demand` include not-yet-arrived crates
+  (`pending_demand`, exposed in `info` along with `active_demand`, `arrived`
+  and `arrival_waves_seen`); an episode can finish only when all waves have
+  arrived and all demand is delivered. Demand observations are normalised by
+  the worst-case per-shop demand
+  `shop_demand_max + waves * demand_arrival_max`. Diagnostics use the
+  per-step `delivered_by_shop` telemetry so demand arrivals are not mistaken
+  for negative deliveries, and reset a shop's service time when a wave
+  re-opens it.
+
+`greedy_action` is deliberately unchanged and remains the Unity
+`DeliveryAgent.Heuristic` reference; `reservation_greedy_action` uses each
+truck's own capacity. These knobs are Python-only research additions and do
+not alter the Unity scene or its default parity contract.
+`scripts/run_m4_lite.py` trains and compares MAPPO/IPPO/QMIX (seeds 0-2,
+1,500 updates x 256 steps, 50 held-out deterministic episodes) on four
+conditions: `default` (reusing main checkpoints), `hetero` (capacities
+1/2/3, speeds 2/1/1), `dynamic` (two waves at steps 30 and 60 adding 1-2
+crates each) and `hetero_dynamic` (both), plus random, greedy and
+reservation-greedy baselines. Reports are written to `benchmarks/M4_LITE.md`,
+`benchmarks/m4_results.json` and `benchmarks/python_m4.png`.
+
 ### Action masking and legality
 
 `coopcity/masking.py` adds a read-only legality layer over the unchanged

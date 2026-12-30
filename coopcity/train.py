@@ -56,6 +56,28 @@ def _env_pair(args: argparse.Namespace, seed: int) -> tuple[CityConfig, CityConf
         "context_features": not bool(
             getattr(args, "no_context_features", False)
         ),
+        "agent_capacities": tuple(
+            int(v) for v in (getattr(args, "agent_capacities", ()) or ())
+        ),
+        "agent_speeds": tuple(
+            int(v) for v in (getattr(args, "agent_speeds", ()) or ())
+        ),
+        "demand_arrival_interval": int(
+            getattr(
+                args,
+                "demand_arrival_interval",
+                CityConfig.demand_arrival_interval,
+            )
+        ),
+        "demand_arrival_waves": int(
+            getattr(args, "demand_arrival_waves", CityConfig.demand_arrival_waves)
+        ),
+        "demand_arrival_min": int(
+            getattr(args, "demand_arrival_min", CityConfig.demand_arrival_min)
+        ),
+        "demand_arrival_max": int(
+            getattr(args, "demand_arrival_max", CityConfig.demand_arrival_max)
+        ),
     }
     return CityConfig(seed=seed, **extra), CityConfig(seed=1000, **extra)
 
@@ -542,6 +564,27 @@ def _train_value_based(args: argparse.Namespace) -> dict:
     return metrics
 
 
+def _parse_int_tuple(value: str) -> tuple[int, ...]:
+    """Parse a comma-separated per-agent list (e.g. ``1,2,3``)."""
+    text = value.strip()
+    if not text:
+        return ()
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated integers, got {value!r}"
+        )
+    try:
+        values = tuple(int(part) for part in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated integers, got {value!r}"
+        ) from exc
+    if any(v < 1 for v in values):
+        raise argparse.ArgumentTypeError("per-agent values must be >= 1")
+    return values
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -579,6 +622,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--capacity", type=int, default=CityConfig.capacity)
     p.add_argument("--shop-demand-min", type=int, default=CityConfig.shop_demand_min)
     p.add_argument("--shop-demand-max", type=int, default=CityConfig.shop_demand_max)
+    p.add_argument(
+        "--agent-capacities",
+        type=_parse_int_tuple,
+        default=(),
+        metavar="C1,C2,...",
+        help="per-agent capacities (empty = homogeneous --capacity)",
+    )
+    p.add_argument(
+        "--agent-speeds",
+        type=_parse_int_tuple,
+        default=(),
+        metavar="S1,S2,...",
+        help="per-agent cells moved per move action (empty = all 1)",
+    )
+    p.add_argument(
+        "--demand-arrival-interval",
+        type=int,
+        default=CityConfig.demand_arrival_interval,
+        help="steps between dynamic-demand arrival waves (0 = static)",
+    )
+    p.add_argument(
+        "--demand-arrival-waves",
+        type=int,
+        default=CityConfig.demand_arrival_waves,
+        help="number of additional demand waves arriving during an episode",
+    )
+    p.add_argument(
+        "--demand-arrival-min",
+        type=int,
+        default=CityConfig.demand_arrival_min,
+        help="minimum crates added by each demand wave",
+    )
+    p.add_argument(
+        "--demand-arrival-max",
+        type=int,
+        default=CityConfig.demand_arrival_max,
+        help="maximum crates added by each demand wave",
+    )
     # QMIX/VDN options.
     p.add_argument("--mixer-hidden", type=int, default=64)
     p.add_argument("--batch-size", type=int, default=64)

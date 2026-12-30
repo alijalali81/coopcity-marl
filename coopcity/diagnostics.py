@@ -112,6 +112,8 @@ def rollout_episode(
             tuple(int(v) for v in env.agent_pos.reshape(-1)),
             tuple(int(v) for v in env.cargo),
             tuple(int(v) for v in env.demand),
+            int(env.pending_demand),
+            int(env.arrival_waves_seen),
         )
 
     seen_states = {state_key(): 0}
@@ -156,14 +158,18 @@ def rollout_episode(
         pickups_total += pickups_step
         cargo_steps += int(cargo_after.sum())
 
+        delivered_by_shop = np.asarray(
+            info.get("delivered_by_shop", np.zeros(n_shops)),
+            dtype=np.int64,
+        )
         for j in range(n_shops):
-            delta = int(prev_demand[j] - demand_after[j])
-            shop_delivered[j] += delta
-            if (
-                shop_service_steps[j] is None
-                and prev_demand[j] > 0
-                and demand_after[j] == 0
-            ):
+            delivered_here = int(delivered_by_shop[j])
+            shop_delivered[j] += delivered_here
+            # A dynamic-demand arrival re-opens a previously cleared shop;
+            # service time refers to the final clearing of its last wave.
+            if demand_after[j] > prev_demand[j]:
+                shop_service_steps[j] = None
+            if delivered_here > 0 and demand_after[j] == 0:
                 shop_service_steps[j] = step_number
 
         # Heatmaps: occupancy after every step; blocked move attempts are
@@ -215,6 +221,8 @@ def rollout_episode(
                 "cargo": [int(c) for c in cargo_after],
                 "demand": [int(d) for d in demand_after],
                 "remaining_demand": int(info["remaining_demand"]),
+                "pending_demand": int(info.get("pending_demand", 0)),
+                "arrived": int(info.get("arrived", 0)),
                 "reward": reward,
                 "delivered": delivered_step,
                 "pickups": pickups_step,
