@@ -124,7 +124,9 @@ talking points).
 - `CoopCityEnv`: pure-NumPy batched environment with seeded resets, ASCII
   renderer, exact parity with the Unity specification and read-only coordination
   telemetry (deliveries per truck, blocked moves, invalid actions, redundant
-  shop visits).
+  shop visits). Also exposes lattice-map city presets (`small`, `default`,
+  `large`, `xlarge`) and an observation-only context-feature ablation for
+  scaling and shaping studies.
 - `baselines.py`: random policy, nearest-target greedy heuristic, and a
   centralised reservation-aware greedy planner.
 - `mappo.py`: compact PyTorch MAPPO/IPPO with categorical actors, centralised
@@ -141,14 +143,22 @@ talking points).
 - `scripts/run_benchmarks.py`: evaluates baselines and trained checkpoints,
   writes JSON/markdown/plots, including coordination metrics, 95% t and
   bootstrap CIs, per-seed distributions and compute-matched comparisons.
-- `tests/`: unit tests (environment, MAPPO/IPPO, QMIX/VDN, statistics and
-  benchmark reporting, Python↔Unity spec parity).
+- `scripts/run_sweeps.py`: resumable parallel runner and evaluator for the
+  shaping, capacity/demand and grid/agent scaling suites; writes
+  `benchmarks/SWEEPS.md`, `benchmarks/sweep_results.json` and
+  `benchmarks/python_sweeps.png`.
+- `tests/`: unit tests (environment, city presets and context ablation,
+  MAPPO/IPPO, QMIX/VDN, statistics, benchmark and sweep reporting,
+  Python↔Unity spec parity).
 
 **Committed research artifacts**
 
 - `benchmarks/RESULTS.md`, `benchmarks/python_results.json`,
   `benchmarks/python_learning_curves.png`, `benchmarks/python_eval_summary.png`,
   `benchmarks/python_coordination.png`, `benchmarks/python_reliability.png`.
+- `benchmarks/SWEEPS.md`, `benchmarks/sweep_results.json`,
+  `benchmarks/python_sweeps.png` — staged shaping, capacity/demand and
+  grid/agent scaling sweeps.
 
 ## Repository layout
 
@@ -159,7 +169,7 @@ talking points).
 ├── LICENSE
 ├── coopcity/                      # Python digital twin
 │   ├── __init__.py
-│   ├── env.py                     # CoopCityEnv, CityConfig, map, rewards
+│   ├── env.py                     # CoopCityEnv, CityConfig, presets, rewards
 │   ├── baselines.py               # random, greedy and reservation-greedy policies
 │   ├── mappo.py                   # MAPPO/IPPO implementation
 │   ├── qmix.py                    # QMIX/VDN implementation
@@ -167,6 +177,7 @@ talking points).
 │   └── train.py                   # training + evaluation CLI
 ├── scripts/
 │   ├── run_benchmarks.py          # evaluate baselines/checkpoints, write results
+│   ├── run_sweeps.py              # train/evaluate shaping, capacity, scaling sweeps
 │   ├── run_all.sh                 # train all runs + rebuild benchmarks
 │   └── make_python_demo.py        # render demo MP4/GIF/poster (Matplotlib+ffmpeg)
 ├── tests/
@@ -175,6 +186,7 @@ talking points).
 │   ├── test_qmix.py               # QMIX/VDN mixer, buffer, update, trainer smoke
 │   ├── test_stats.py              # IQM, bootstrap CIs, profiles, thresholds
 │   ├── test_benchmarks.py         # reporting: reliability, compute, markdown
+│   ├── test_sweeps.py             # presets, context ablation, sweep reporting
 │   └── test_parity.py             # Unity C# constants/config vs Python twin
 ├── config/
 │   └── coopcity_ppo.yaml          # Unity ML-Agents PPO config
@@ -205,7 +217,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (55 tests, ~3 s on CPU).
+# Run the test suite (64 tests, ~5 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -233,6 +245,10 @@ python3 -m coopcity.train --algo qmix --updates 1500 --seed 0 \
 # Train all benchmark runs and rebuild benchmarks/ (serial, longer).
 bash scripts/run_all.sh
 
+# Train sweep conditions (resumable; 8 parallel jobs) and rebuild sweep report.
+python3 scripts/run_sweeps.py run --suite all --jobs 8
+python3 scripts/run_sweeps.py report
+
 # Render the demo video/GIF/poster into docs/media/ (needs ffmpeg; ~30 s).
 # Uses runs/mappo_seed0/checkpoint.pt when present, else the greedy rule.
 python3 scripts/make_python_demo.py
@@ -247,6 +263,29 @@ A single training run writes `checkpoint.pt`, `metrics.json` and
 `make_python_demo.py` writes `python_twin_demo.mp4`, `python_twin_demo.gif`
 (unless `--no-gif`) and `python_twin_demo_poster.png`; `--poster-only` skips
 encoding the video.
+
+### Research knobs: presets, shaping and context ablation
+
+The default benchmark configuration is unchanged, but `coopcity.train` accepts
+knobs used by the sweep studies:
+
+| Knob | Values | Effect |
+|---|---|---|
+| `--preset` | `small`, `default`, `large`, `xlarge` | lattice city size, agents, factories, shops and step limit; observations resize automatically |
+| `--shaping-coef` / `--no-shaping` | `0.0`, `0.01`, `0.03`, `0.05` | target-set distance shaping weight |
+| `--no-context-features` | flag | zero observation indices 3–8 (four context flags + nearest-target offset) without changing dynamics or reward |
+| `--capacity` | `1`, `2`, `3` | truck capacity |
+| `--shop-demand-min` / `--shop-demand-max` | `1`–`2`, `1`–`3`, `1`–`5` | per-shop demand range |
+
+| Preset | Grid | Agents | Factories | Shops | Max steps |
+|---|---:|---:|---:|---:|---:|
+| `small` | 9x9 | 2 | 2 | 2 | 100 |
+| `default` | 12x12 | 3 | 3 | 4 | 120 |
+| `large` | 15x15 | 4 | 4 | 5 | 180 |
+| `xlarge` | 18x18 | 5 | 5 | 6 | 240 |
+
+See [`docs/design.md`](docs/design.md#city-presets-and-sweep-knobs) for the
+exact preset layouts and sweep protocol.
 
 ## Quick start: Unity project
 
@@ -569,6 +608,44 @@ MAPPO `12.64 [12.18, 12.84]`, IPPO `12.18 [10.84, 12.81]`, reservation greedy
 Full per-seed numbers and JSON: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md),
 [`benchmarks/python_results.json`](benchmarks/python_results.json).
 
+### Environment sweeps: shaping, capacity/demand and scaling
+
+`scripts/run_sweeps.py` re-runs the main protocol (1,500 updates × 256 rollout
+steps, 50 held-out episodes) over 19 conditions (112 trained seed-condition
+jobs plus 25 reused main-benchmark default checkpoints), using 5 seeds for
+shaping and 3 seeds for capacity/demand and scaling. Full tables, per-seed JSON
+and protocol notes are in [`benchmarks/SWEEPS.md`](benchmarks/SWEEPS.md) and
+[`benchmarks/sweep_results.json`](benchmarks/sweep_results.json). (With 3 seeds
+the IQM is undefined and shown as `-`; in JSON it is `null`.)
+
+![Environment sweeps](benchmarks/python_sweeps.png)
+
+- **Context features are essential.** At shaping `0.03`, MAPPO scores
+  `12.64 ± 0.21` (99.6% success) with the four context flags and two
+  nearest-target offsets, but `−2.89 ± 1.56` (0% success, every episode times
+  out) when observation indices 3–8 are zeroed; at `0.01` the no-context run is
+  also stuck (`−1.21`, 0% success). Without them PPO collapses back to staying.
+- **Shaping strength.** Zero shaping leaves PPO weak (`2.46`/`2.31` returns,
+  33.2%/30.8% success for MAPPO/IPPO). `0.03` is the best success-first setting
+  (MAPPO 99.6%, IPPO 90.8%); `0.05` yields higher returns (`14.16`/`13.97`)
+  but returns include the larger shaping term and success slips to 95.2%/92.0%.
+  Because returns are not comparable across shaping coefficients, the sweep is
+  also reported on success, delivered fraction and steps.
+- **Capacity/demand.** Capacity 2 is the best default at demand `1–3` (MAPPO
+  99.3%, IPPO 84.7% success). Capacity 1 collapses under demand `1–5` (IPPO 0%,
+  MAPPO 35.3% success); capacity 3 rescues demand `1–5` (MAPPO 78.0%, IPPO
+  58.0%) but is less sample-efficient at lower demand (MAPPO `10.34 ± 3.23` at
+  capacity 3 vs `12.70 ± 0.25` at capacity 2, demand `1–3`). Both hand-coded
+  baselines deliver after a single pickup, so their behaviour is identical
+  across capacities; reservation greedy reaches 100% success except at
+  capacity 1 with demand `1–5` (90.0%).
+- **Grid/agent scaling.** On `small` (9×9, 2 agents) all three learned methods
+  reach 100% success. On `large` (15×15, 4 agents) QMIX still solves the task
+  (97.3% success, return `15.52`) while MAPPO collapses (`−2.66`, 1.3%) and
+  IPPO reaches only 12.7% success. On `xlarge` (18×18, 5 agents) MAPPO succeeds
+  on 31.3% and IPPO on 10.0% of episodes (high 3-seed variance), far below the
+  reservation planner (100%, return `22.27`). QMIX was not trained at `xlarge`.
+
 ## Unity ML-Agents training
 
 `config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO:
@@ -639,7 +716,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **55 tests pass** (~3 s on CPU).
+Current status: **64 tests pass** (~5 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -663,6 +740,10 @@ Current status: **55 tests pass** (~3 s on CPU).
 - `tests/test_benchmarks.py` — derived PPO optimizer-step counts, synthetic
   10-seed reliability and compute blocks (bootstrap summaries, pairwise
   matrices, threshold medians), and markdown report generation.
+- `tests/test_sweeps.py` — lattice-map presets and validation, context-feature
+  ablation equivalence and zeros, sweep condition definitions/reuse/paths, CLI
+  args reaching the environment config, strict JSON sanitising, markdown/plot
+  reporting and a real-checkpoint sweep evaluation on the `small` preset.
 - `tests/test_env.py` also covers coordination telemetry accounting (per-agent
   deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
@@ -715,9 +796,11 @@ Core references:
   `+1.08`, 95% bootstrap CI `[0.28, 2.45]`), but MAPPO and IPPO are not
   separated (`+0.23`, CI `[−1.35, +1.56]`), and each PPO method has one or two
   weak seeds (MAPPO seed 8 `6.21`; IPPO seeds 1 `8.35` and 5 `10.50`). These
-  rankings are still specific to one fixed map, reward and budget; run the
-  shaping, capacity/demand and map/agent scaling sweeps before treating them as
-  general.
+  rankings are specific to the default map, reward and budget; the sweeps show
+  that the QMIX-over-PPO gap grows with map size (at `large`, QMIX 97.3%
+  success vs MAPPO 1.3% and IPPO 12.7%), while PPO's success depends strongly on
+  context features and shaping. Sweep conditions use 3–5 seeds, so their
+  confidence intervals are wide.
 - **Strong centralised heuristic.** All four learned policies beat the simple
   greedy heuristic on mean return and success, but the reservation-aware planner
   reaches 100% success on all 50 evaluation seeds and a higher return (`14.03`,
@@ -739,8 +822,11 @@ Core references:
   delivery-imbalance metrics are computed in the Python twin's evaluation; the
   Unity C# runtime does not yet emit matching counters.
 - **Reward shaping.** Shaping and pickup rewards were chosen after diagnosing
-  the stay-still local optimum; an ablation grid is needed to quantify each
-  term's contribution.
+  the stay-still local optimum. The shaping/context ablation in
+  [`benchmarks/SWEEPS.md`](benchmarks/SWEEPS.md) shows the context features and
+  shaping coefficient are both load-bearing (no context: 0% success), but it
+  varies only the target-set distance weight, not the pickup/delivery terms
+  individually.
 - **Runtime difference.** Python resolves move conflicts in a seeded random
   order; Unity resolves them in agent execution order. Both forbid shared cells,
   but who wins a contested cell can differ. The effect should be small but must
@@ -759,7 +845,7 @@ and likely interview questions. A concise description you can adapt:
 > coordination telemetry (blocked moves, redundant shop visits, delivery
 > imbalance); and built a reproducible 10-seed benchmark with t and bootstrap
 > confidence intervals, IQM, performance profiles, compute-matched comparisons,
-> random/greedy/reservation-greedy baselines, 55 unit tests and plots.
+> random/greedy/reservation-greedy baselines, 64 unit tests and plots.
 
 ## License
 

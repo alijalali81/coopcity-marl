@@ -23,7 +23,13 @@ from pathlib import Path
 import numpy as np
 
 from .baselines import greedy_action, random_action
-from .env import CityConfig, NUM_ACTIONS, CoopCityEnv
+from .env import (
+    CITY_PRESETS,
+    CityConfig,
+    NUM_ACTIONS,
+    CoopCityEnv,
+    city_preset_kwargs,
+)
 from .mappo import MAPPO, MAPPOConfig, RolloutBuffer
 from .qmix import QMIX, QMIXConfig, QMIXReplayBuffer
 
@@ -36,6 +42,7 @@ def _env_pair(args: argparse.Namespace, seed: int) -> tuple[CityConfig, CityConf
     if shaping is None:
         shaping = CityConfig.shaping_coef
     extra = {
+        **city_preset_kwargs(str(getattr(args, "preset", "default"))),
         "shaping_coef": float(shaping),
         "capacity": int(getattr(args, "capacity", CityConfig.capacity)),
         "shop_demand_min": int(
@@ -43,6 +50,9 @@ def _env_pair(args: argparse.Namespace, seed: int) -> tuple[CityConfig, CityConf
         ),
         "shop_demand_max": int(
             getattr(args, "shop_demand_max", CityConfig.shop_demand_max)
+        ),
+        "context_features": not bool(
+            getattr(args, "no_context_features", False)
         ),
     }
     return CityConfig(seed=seed, **extra), CityConfig(seed=1000, **extra)
@@ -488,6 +498,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--share-actor", action="store_true")
     p.add_argument("--no-shaping", action="store_true")
     p.add_argument("--shaping-coef", type=float, default=None)
+    p.add_argument(
+        "--no-context-features",
+        action="store_true",
+        help="ablate the four context flags and nearest-target offset entries",
+    )
+    p.add_argument(
+        "--preset",
+        choices=sorted(CITY_PRESETS),
+        default="default",
+        help="city layout/agent-count preset for scaling studies",
+    )
     p.add_argument("--capacity", type=int, default=CityConfig.capacity)
     p.add_argument("--shop-demand-min", type=int, default=CityConfig.shop_demand_min)
     p.add_argument("--shop-demand-max", type=int, default=CityConfig.shop_demand_max)

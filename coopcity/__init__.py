@@ -2,6 +2,7 @@
 
 from .env import (
     ACTION_NAMES,
+    CITY_PRESETS,
     DEFAULT_FACTORIES,
     DEFAULT_MAP,
     DEFAULT_SHOPS,
@@ -9,12 +10,15 @@ from .env import (
     NUM_ACTIONS,
     CityConfig,
     CoopCityEnv,
+    city_preset_kwargs,
     make_env,
+    make_lattice_map,
 )
 from .baselines import greedy_action, random_action, reservation_greedy_action
 
 __all__ = [
     "ACTION_NAMES",
+    "CITY_PRESETS",
     "DEFAULT_FACTORIES",
     "DEFAULT_MAP",
     "DEFAULT_SHOPS",
@@ -22,7 +26,9 @@ __all__ = [
     "NUM_ACTIONS",
     "CityConfig",
     "CoopCityEnv",
+    "city_preset_kwargs",
     "make_env",
+    "make_lattice_map",
     "greedy_action",
     "random_action",
     "reservation_greedy_action",

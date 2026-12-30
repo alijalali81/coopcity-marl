@@ -217,6 +217,50 @@ telemetry fields do not alter dynamics or the Unity parity contract.
 - Shared evaluation and checkpointing path with MAPPO: public `act(obs, state,
   deterministic)` and `QMIX.from_checkpoint(...)`.
 
+### City presets and sweep knobs
+
+`make_lattice_map(blocks)` builds the square lattice family behind the default
+map: side `3 * blocks`, road rows/columns `1, 4, 7, ...`, border and 2x2
+building blocks as walls. `blocks=4` is byte-identical to `DEFAULT_MAP`.
+`CITY_PRESETS` places entities and starts on road intersections:
+
+| Preset | Grid | Agents | Factories | Shops | Max steps | Obs dim (default config) |
+|---|---:|---:|---:|---:|---:|---:|
+| `small` | 9x9 | 2 | 2 | 2 | 100 | 24 |
+| `default` | 12x12 | 3 | 3 | 4 | 120 | 35 |
+| `large` | 15x15 | 4 | 4 | 5 | 180 | 43 |
+| `xlarge` | 18x18 | 5 | 5 | 6 | 240 | 51 |
+
+- `--preset {small,default,large,xlarge}` in `coopcity.train` selects a preset;
+  observation size, global-state size and network input layers follow the
+  preset automatically.
+- `--no-context-features` sets `CityConfig.context_features=False`, which
+  zeroes the four context flags and two nearest-target offset entries (indices
+  3–8 for the default config). This matches the information content of the
+  earlier 29-float observation while keeping the network input width fixed; it
+  is an observation-only ablation (dynamics and rewards are unchanged).
+- `--shaping-coef`, `--capacity`, `--shop-demand-min` and `--shop-demand-max`
+  expose reward shaping and task pressure without code changes.
+- Presets, context ablation and sweeps are Python-twin research knobs; the
+  Unity project stays on the default 12x12 map/3-agent configuration and the
+  Unity-facing `greedy_action` heuristic is unchanged.
+
+`scripts/run_sweeps.py` runs and reports three suites with the same 1,500
+updates x 256 steps = 384,000 environment steps per seed and 50 held-out
+deterministic evaluation episodes as the main benchmark:
+
+| Suite | Conditions | Algorithms | Seeds |
+|---|---|---|---|
+| Shaping | coefficient `{0.0, 0.01, 0.03, 0.05}`; context ablation (MAPPO, `0.01`/`0.03`) | MAPPO, IPPO | 0–4 |
+| Capacity/demand | capacity `{1, 2, 3}` x demand `{1–2, 1–3, 1–5}` | MAPPO, IPPO | 0–2 |
+| Scaling | presets `small`, `default`, `large`, `xlarge` | MAPPO, IPPO, QMIX (`xlarge`: MAPPO, IPPO) | 0–2 |
+
+Default points reuse the main-benchmark checkpoints. Because rewards include
+shaping and larger/harder settings change the achievable total return,
+sweep conditions are compared on success, delivered fraction and steps as well
+as return. Reports are written to `benchmarks/SWEEPS.md`,
+`benchmarks/sweep_results.json` and `benchmarks/python_sweeps.png`.
+
 ### Benchmark statistics and reliability
 
 - `stats.py` implements dependency-free robust summaries used by

@@ -58,6 +58,88 @@ DEFAULT_SHOPS = ((10, 4), (10, 7), (7, 10), (4, 10))
 DEFAULT_STARTS = ((1, 1), (1, 10), (10, 1))
 
 
+def make_lattice_map(blocks: int) -> tuple[str, ...]:
+    """Square lattice city map with ``blocks`` road lines per axis.
+
+    The side length is ``3 * blocks``: border rows/columns and the 2x2
+    building blocks between road lines are walls, while road lines sit at
+    rows/columns ``1, 4, 7, ...``. ``blocks=4`` reproduces ``DEFAULT_MAP``
+    (12x12 with 4x4 road intersections).
+    """
+    if blocks < 2:
+        raise ValueError("blocks must be >= 2")
+    size = 3 * blocks
+    road_lines = set(1 + 3 * i for i in range(blocks))
+    rows: list[str] = []
+    for r in range(size):
+        if r == 0 or r == size - 1:
+            rows.append("#" * size)
+        elif r in road_lines:
+            rows.append("#" + "." * (size - 2) + "#")
+        else:
+            rows.append(
+                "".join("." if c in road_lines else "#" for c in range(size))
+            )
+    return tuple(rows)
+
+
+# Scaling presets for grid/agent scaling studies. The default preset is
+# resolved to CityConfig defaults so the committed benchmark is unchanged.
+CITY_PRESETS: dict[str, dict] = {
+    "small": {
+        "blocks": 3,
+        "num_agents": 2,
+        "max_steps": 100,
+        "factories": ((1, 4), (4, 1)),
+        "shops": ((7, 4), (4, 7)),
+        "starts": ((1, 1), (7, 7)),
+    },
+    "default": {
+        "blocks": 4,
+        "num_agents": 3,
+        "max_steps": 120,
+        "factories": DEFAULT_FACTORIES,
+        "shops": DEFAULT_SHOPS,
+        "starts": DEFAULT_STARTS,
+    },
+    "large": {
+        "blocks": 5,
+        "num_agents": 4,
+        "max_steps": 180,
+        "factories": ((1, 4), (1, 10), (4, 1), (10, 1)),
+        "shops": ((13, 4), (13, 10), (7, 13), (10, 13), (13, 13)),
+        "starts": ((1, 1), (1, 13), (13, 1), (13, 13)),
+    },
+    "xlarge": {
+        "blocks": 6,
+        "num_agents": 5,
+        "max_steps": 240,
+        "factories": ((1, 4), (1, 10), (1, 16), (4, 1), (10, 1)),
+        "shops": ((16, 4), (16, 10), (16, 16), (7, 16), (13, 16), (16, 13)),
+        "starts": ((1, 1), (1, 7), (1, 16), (16, 1), (16, 16)),
+    },
+}
+
+
+def city_preset_kwargs(name: str) -> dict:
+    """Return ``CityConfig`` keyword arguments for a layout preset."""
+    if name == "default":
+        return {}
+    if name not in CITY_PRESETS:
+        raise ValueError(
+            f"unknown city preset {name!r}; choose from {sorted(CITY_PRESETS)}"
+        )
+    preset = CITY_PRESETS[name]
+    return {
+        "num_agents": int(preset["num_agents"]),
+        "max_steps": int(preset["max_steps"]),
+        "map_rows": make_lattice_map(int(preset["blocks"])),
+        "factories": tuple(preset["factories"]),
+        "shops": tuple(preset["shops"]),
+        "starts": tuple(preset["starts"]),
+    }
+
+
 @dataclass
 class CityConfig:
     """Configuration shared by the Python twin and the Unity scene."""
@@ -78,6 +160,10 @@ class CityConfig:
     factories: tuple[tuple[int, int], ...] = field(default=DEFAULT_FACTORIES)
     shops: tuple[tuple[int, int], ...] = field(default=DEFAULT_SHOPS)
     starts: tuple[tuple[int, int], ...] = field(default=DEFAULT_STARTS)
+    # Research ablation: zero the four context flags and the two nearest-target
+    # offset entries (indices 3-8), matching the information of the earlier
+    # 29-float observation while keeping the network input width fixed.
+    context_features: bool = True
 
     def __post_init__(self) -> None:
         if len(self.starts) < self.num_agents:
@@ -171,22 +257,28 @@ class CoopCityEnv:
             and self.cargo[agent_index] > 0
             and self.demand[shop_index] > 0
         )
-        target = self._target(agent_index)
-        if target is None:
-            target_dr, target_dc = 0.0, 0.0
+        if self.cfg.context_features:
+            target = self._target(agent_index)
+            if target is None:
+                target_dr, target_dc = 0.0, 0.0
+            else:
+                target_dr = (target[0] - r) / denom_r
+                target_dc = (target[1] - c) / denom_c
+            context: list[float] = [
+                float(at_factory),
+                float(at_shop),
+                float(can_pickup),
+                float(can_deliver),
+                target_dr,
+                target_dc,
+            ]
         else:
-            target_dr = (target[0] - r) / denom_r
-            target_dc = (target[1] - c) / denom_c
+            context = [0.0] * 6
         parts: list[float] = [
             r / denom_r,
             c / denom_c,
             self.cargo[agent_index] / self.cfg.capacity,
-            float(at_factory),
-            float(at_shop),
-            float(can_pickup),
-            float(can_deliver),
-            target_dr,
-            target_dc,
+            *context,
         ]
         for fr, fc in self.factories:
             parts.extend(((fr - r) / denom_r, (fc - c) / denom_c))

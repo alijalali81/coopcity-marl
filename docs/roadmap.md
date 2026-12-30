@@ -3,9 +3,11 @@
 ## Status
 
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
-  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry, 55
+  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry, 64
   tests, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
-  performance profiles, compute-matched comparisons and plots.
+  performance profiles, compute-matched comparisons and plots, plus completed
+  shaping, capacity/demand and grid/agent scaling sweeps (19 conditions,
+  `benchmarks/SWEEPS.md`).
 - **M1 — Unity scene and manual play (implemented, needs first Unity open).**
   Procedural scene builder, ML-Agents agents, group rewards, HUD, YAML config.
 - **M2 — Unity ML-Agents training smoke test.** Run `mlagents-learn` for
@@ -47,16 +49,31 @@
    not separated (`+0.23` mean, CI `[−1.35, +1.56]`), while QMIX is clearly
    ahead of both. More seeds matter less now than varying the environment
    (shaping, capacity/demand, map/agent scale).
-2. **Ablate shaping (knobs in place).** Compare shaping coefficients `0.0`,
-   `0.01`, `0.03`, and `0.05` with and without the context flags. The
-   qualitative finding so far is that too-weak shaping makes "stay" a local
-   optimum for PPO. `coopcity.train` accepts `--shaping-coef` and
-   `--no-shaping`; the full sweep is still to run.
-3. **Capacity/demand sweep (knobs in place).** Capacity `{1, 2, 3}` × demand
-   `{1–2, 1–3, 1–5}` to find where coordination pressure makes the centralised
-   critic matter. `coopcity.train` accepts `--capacity`, `--shop-demand-min`
-   and `--shop-demand-max`; the sweep itself is still to run.
-4. **Coordination metric (done).** The Python twin tracks per-agent deliveries,
+2. **Shaping and context ablation (done, 5 seeds).** Shaping coefficients
+   `0.0`, `0.01`, `0.03`, `0.05` plus MAPPO with context features zeroed at
+   `0.01` and `0.03` (`benchmarks/SWEEPS.md`). Findings: with context features,
+   MAPPO reaches `12.64 ± 0.21` and 99.6% success at `0.03` (IPPO `11.38 ±
+   1.60`, 90.8%); zero shaping leaves PPO at 33.2%/30.8% success; `0.05` raises
+   return (`14.16`/`13.97`) but lowers success (95.2%/92.0%); without context
+   features PPO collapses to staying (`−2.89`, 0% success at `0.03`, all
+   episodes time out). Shaping strength and context are both load-bearing.
+3. **Capacity/demand sweep (done, 3 seeds).** Capacity `{1, 2, 3}` × demand
+   `{1–2, 1–3, 1–5}` for MAPPO/IPPO (`benchmarks/SWEEPS.md`). Capacity 2 is the
+   best default (MAPPO 99.3% / IPPO 84.7% success at demand `1–3`); capacity 1
+   collapses at demand `1–5` (IPPO 0%, MAPPO 35.3%); capacity 3 rescues demand
+   `1–5` (MAPPO 78.0%, IPPO 58.0%) but learns less reliably at lower demand.
+   The centralised critic gives MAPPO no consistent advantage over IPPO across
+   capacity/demand cells, though MAPPO is more stable at capacity 2, demand
+   `1–3`.
+4. **Grid/agent scaling (done, 3 seeds).** Lattice presets `small` (9×9,
+   2 agents), `default` (12×12, 3), `large` (15×15, 4), `xlarge` (18×18, 5)
+   for MAPPO/IPPO plus QMIX up to `large`. All learned methods solve `small`
+   (100% success). On `large`, QMIX keeps 97.3% success (return `15.52`) while
+   MAPPO collapses (`−2.66`, 1.3%) and IPPO gets 12.7%. On `xlarge`, MAPPO
+   reaches 31.3% and IPPO 10.0% success, far below reservation greedy (100%,
+   return `22.27`). Scaling exposes a large robustness gap between value
+   factorisation and PPO without context engineering.
+5. **Coordination metric (done).** The Python twin tracks per-agent deliveries,
    blocked moves, invalid actions and redundant shop visits (moving onto a shop
    whose demand is already zero); evaluation aggregates these plus delivery
    imbalance (max − min crates delivered across trucks) with 95% CIs in
@@ -70,7 +87,7 @@
    and redundant shop visits (4.30/3.88) per episode; PPO variants record zero
    invalid interactions. QMIX has the lowest blocked-move count among learned
    policies.
-5. **Greedy baseline improvement (done).** `reservation_greedy_action` adds
+6. **Greedy baseline improvement (done).** `reservation_greedy_action` adds
    shop-demand/factory reservations, priority move planning and corridor
    yielding to the simple greedy rule. It reaches 100% delivery and success
    with zero blocked moves across the 50 evaluation seeds (return 14.03, 57.7
@@ -102,7 +119,7 @@ Talking points:
   evaluation on held-out seeds; diagnosed the "policy collapses to staying"
   local optimum and fixed it with context features, pickup reward and
   target-set shaping.
-- **Rigor:** 55 unit tests (including statistics/reporting and static
+- **Rigor:** 64 unit tests (including statistics/reporting and static
   Unity↔Python spec parity checks), fixed seeds, separated training/evaluation
   seeds, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
   performance profiles and compute-matched comparisons; baselines (random,
@@ -111,6 +128,10 @@ Talking points:
 - **Communication:** README explains setup, environment math, commands,
   results and failure modes; `docs/research.md` situates the project in the
   MARL/Unity landscape.
+- **Sweeps and ablations:** 19-condition sweep study over shaping/context
+  features, capacity/demand and map/agent scaling (`benchmarks/SWEEPS.md`);
+  shows context features are essential, capacity 2 is the default sweet spot,
+  and QMIX's advantage over PPO grows with map size.
 
 Possible interview question to prepare for: *"Does the centralised critic help
 here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM
@@ -119,8 +140,9 @@ here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM
 IPPO seeds 1 and 5 at `8.35` and `10.50`) and the pairwise mean difference is
 `+0.23` (95% bootstrap CI `[−1.35, +1.56]`, `P = 0.61`). The default local
 35-float observation is already close to fully observed, so the centralised
-critic adds little on this map; the capacity/demand and map-scaling sweeps
-should test whether that changes when coordination pressure rises. A second
+critic adds little on this map; the capacity/demand sweep still shows no
+consistent MAPPO-over-IPPO advantage when pressure rises, and on `large` PPO
+degrades sharply while QMIX stays robust (97.3% success). A second
 useful question is *"Did value factorisation beat MAPPO?"* Answer: yes on this
 benchmark — QMIX beats MAPPO by `+1.08` mean (95% bootstrap CI `[0.28, 2.45]`)
 and `+0.44` IQM (`[0.23, 0.93]`), ranks first among learned policies
