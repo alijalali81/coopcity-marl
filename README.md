@@ -141,6 +141,9 @@ talking points).
 - `train.py`: training and evaluation loop for MAPPO, IPPO, QMIX and VDN with
   deterministic held-out evaluation, logging, checkpoints and learning curves;
   `--mask-actions` enables masked training for PPO and QMIX/VDN.
+- `diagnostics.py`: read-only coordination diagnostics 2.0 — congestion
+  heatmaps, deadlock/stall detection, per-shop service times, hoarding and
+  delivery Gini, plus per-step telemetry export.
 - `stats.py`: dependency-free robust evaluation statistics — interquartile mean
   (IQM), percentile bootstrap CIs, probability of improvement, pairwise
   bootstrap differences, single-task performance profiles and
@@ -156,9 +159,14 @@ talking points).
   unmasked vs test-time mask vs masked training plus masked/unmasked
   baselines; writes `benchmarks/MASKING.md`, `benchmarks/masking_results.json`
   and `benchmarks/python_masking.png`.
+- `scripts/analyze_runs.py`: evaluates trained runs and baselines with
+  diagnostics 2.0 and writes `benchmarks/DIAGNOSTICS.md`,
+  `benchmarks/diagnostics.json` and `benchmarks/python_diagnostics.png`;
+  `--telemetry-dir DIR` exports per-episode per-step JSON telemetry.
 - `tests/`: unit tests (environment, city presets and context ablation,
-  MAPPO/IPPO, QMIX/VDN, action masking and the legality study, statistics,
-  benchmark and sweep reporting, Python↔Unity spec parity).
+  MAPPO/IPPO, QMIX/VDN, action masking and the legality study, coordination
+  diagnostics, statistics, benchmark and sweep reporting, Python↔Unity spec
+  parity).
 
 **Committed research artifacts**
 
@@ -170,6 +178,9 @@ talking points).
   grid/agent scaling sweeps.
 - `benchmarks/MASKING.md`, `benchmarks/masking_results.json`,
   `benchmarks/python_masking.png` — action-masking / legality study.
+- `benchmarks/DIAGNOSTICS.md`, `benchmarks/diagnostics.json`,
+  `benchmarks/python_diagnostics.png` — coordination diagnostics 2.0
+  (deadlocks, congestion, per-shop service time, hoarding, Gini, telemetry).
 
 ## Repository layout
 
@@ -228,7 +239,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (75 tests, ~8 s on CPU).
+# Run the test suite (82 tests, ~8 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -263,6 +274,12 @@ python3 scripts/run_sweeps.py report
 # Train masked variants (resumable; 8 parallel jobs) and rebuild masking report.
 python3 scripts/run_masking.py run --jobs 8
 python3 scripts/run_masking.py report
+
+# Coordination diagnostics 2.0 over the 10-seed runs and baselines; optionally
+# export per-episode per-step telemetry JSON.
+python3 scripts/analyze_runs.py --algos mappo ippo qmix vdn \
+  --seeds 0 1 2 3 4 5 6 7 8 9 --eval-episodes 50 --deadlock-window 20 \
+  --telemetry-dir runs/telemetry
 
 # Render the demo video/GIF/poster into docs/media/ (needs ffmpeg; ~30 s).
 # Uses runs/mappo_seed0/checkpoint.pt when present, else the greedy rule.
@@ -707,6 +724,56 @@ tables are in [`benchmarks/MASKING.md`](benchmarks/MASKING.md) and
   in `MASKING.md` are wide; run `--seeds`-extended variants before making
   fine-grained significance claims.
 
+### Coordination diagnostics 2.0
+
+`coopcity/diagnostics.py` and `scripts/analyze_runs.py` re-evaluate the 10-seed
+main checkpoints plus baselines on 50 held-out episodes per seed and report
+diagnostics beyond aggregate return: deadlock/stall flags, congestion heatmaps,
+per-shop service times, hoarding, delivery Gini and optional per-step telemetry
+export. Full tables, JSON and protocol are in
+[`benchmarks/DIAGNOSTICS.md`](benchmarks/DIAGNOSTICS.md) and
+[`benchmarks/diagnostics.json`](benchmarks/diagnostics.json).
+
+![Coordination diagnostics](benchmarks/python_diagnostics.png)
+
+| Policy | Deadlock flag (stalled / frozen / cycle) | Gini ± std | End cargo / ep | Pickup utilisation | Top blocked cell |
+|---|---:|---:|---:|---:|---|
+| MAPPO | 36.6% (36.6 / 1.6 / 9.4) | 0.346 ± 0.079 | 3.15 | 71.6% | (9,2), 18.8% |
+| IPPO | 62.0% (62.0 / 3.2 / 8.2) | 0.498 ± 0.130 | 2.93 | 72.7% | (11,1), 27.2% |
+| QMIX | 29.8% (26.2 / 1.0 / 9.8) | 0.203 ± 0.020 | 3.97 | 66.8% | (4,0), 7.8% |
+| VDN | 51.4% (39.6 / 3.4 / 36.2) | 0.164 ± 0.031 | 3.62 | 68.6% | (0,7), 7.5% |
+| Reservation greedy | 0.0% (0 / 0 / 0) | 0.077 ± 0.059 | 0.92 | 89.8% | none (0 blocked) |
+| Greedy | 50.0% (50.0 / 34.0 / 34.0) | 0.254 ± 0.151 | 1.26 | 84.1% | (2,4), 57.5% |
+| Random | 100.0% (94.0 / 0.0 / 100.0) | 0.067 ± 0.200 | 1.92 | 4.3% | (2,2), 3.4% |
+
+- **Stalls and cycles concentrate in PPO and VDN, not QMIX or the planner.**
+  No reservation-greedy episode flags a deadlock; QMIX flags 29.8%, MAPPO
+  36.6%, VDN 51.4% and IPPO 62.0% (greedy 50%, random 100%). State cycles are
+  especially common in VDN (36.2%) and greedy/random (34%/100%) while QMIX is
+  9.8%. These flags are heuristic: a ≥20-step delivery gap can simply be grid
+  travel, and a single stay step can mark a repeated state; they are diagnostic
+  signals, not proofs of deadlock.
+- **Congestion.** Blocked-move attempts cluster at a few chokepoints: MAPPO
+  repeatedly pushes into `(9,2)`, `(6,8)` and `(3,8)`; IPPO into `(11,1)`,
+  `(2,2)` and `(9,9)`; greedy into `(2,4)` (57.5% of its few blocked attempts);
+  QMIX and VDN are far more spatially spread (top cells 7.5–7.8%) and QMIX has
+  the fewest blocked attempts (4.10/ep).
+- **Per-shop service time.** Shops 0 `(10,4)` and 3 `(4,10)` are served first
+  by every policy (QMIX means 18.1 and 16.6 steps), while shops 1 `(10,7)` and
+  2 `(7,10)` are the bottlenecks (mean service 31–54 steps for learned
+  policies, each shop fulfilled in 92.6–100% of episodes). The reservation
+  planner serves every shop in 50/50 episodes.
+- **Hoarding and delivery balance.** Every policy often ends with crates still
+  aboard (hoarding flag 80% for reservation greedy, 93–99% for learned
+  policies), because capacity 2 leaves over-picked crates when the last shop is
+  filled. End-of-episode cargo and pickup utilisation separate them better:
+  reservation greedy leaves `0.92` crates/ep and uses `89.8%` of pickups, while
+  learned policies leave `2.93–3.97` crates and use `67–73%`. Delivery Gini is
+  lowest for VDN (`0.164 ± 0.031`) and QMIX (`0.203 ± 0.020`), highest for IPPO
+  (`0.498 ± 0.130`) and MAPPO (`0.346 ± 0.079`), confirming the 10-seed
+  imbalance ranking (per-truck mean deliveries: IPPO `5.3, 1.6, 0.8` vs
+  reservation greedy `2.7, 3.0, 2.2`).
+
 ## Unity ML-Agents training
 
 `config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO:
@@ -780,7 +847,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **75 tests pass** (~8 s on CPU).
+Current status: **82 tests pass** (~8 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -815,6 +882,10 @@ Current status: **75 tests pass** (~8 s on CPU).
   targets, and `--mask-actions` trainer smoke tests.
 - `tests/test_masking_study.py` — masking study evaluation helper, baseline
   masking interventions, strict JSON and report/plot generation.
+- `tests/test_diagnostics.py` — Gini edge cases, cargo conservation
+  (`pickups == delivered + end_cargo`), deadlock/stall/frozen/state-cycle
+  detection, shop service times, hoarding, heatmaps, telemetry export, strict
+  JSON and report/plot generation.
 - `tests/test_env.py` also covers coordination telemetry accounting (per-agent
   deliveries, blocked moves, invalid actions, redundant shop visits).
 - `tests/test_parity.py` — static checks that the C# `CityConfig` defaults, map,
@@ -889,9 +960,11 @@ Core references:
   on this task through multiplicative positive feedback, echoing the well-known
   QMIX stability sensitivity. This is a documented adaptation, not canonical
   QMIX, and should be compared with weight-scheme ablations on more tasks.
-- **Coordination telemetry is Python-only.** Redundant-visit, blocked-move and
-  delivery-imbalance metrics are computed in the Python twin's evaluation; the
-  Unity C# runtime does not yet emit matching counters.
+- **Coordination telemetry and diagnostics are Python-only.** Redundant-visit,
+  blocked-move, delivery-imbalance, deadlock/cycle, hoarding and Gini
+  diagnostics are computed in the Python twin; the Unity C# runtime does not
+  yet emit matching counters. Deadlock flags are threshold-based heuristics
+  (`window=20`), not formal deadlock proofs.
 - **Action masking is conservative and Python-only.** The distributed
   product-set mask guarantees zero penalties but rejects some jointly legal
   moves (it hurts reservation greedy under post-hoc masking), and Unity does
@@ -920,8 +993,9 @@ and likely interview questions. A concise description you can adapt:
 > coordination telemetry (blocked moves, redundant shop visits, delivery
 > imbalance); and built a reproducible 10-seed benchmark with t and bootstrap
 > confidence intervals, IQM, performance profiles, compute-matched comparisons,
-> random/greedy/reservation-greedy baselines, action-masking study, 75 unit
-> tests and plots.
+> random/greedy/reservation-greedy baselines, action-masking study,
+> coordination diagnostics 2.0 (deadlocks, congestion, hoarding, Gini,
+> telemetry), 82 unit tests and plots.
 
 ## License
 

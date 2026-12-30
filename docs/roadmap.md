@@ -3,8 +3,8 @@
 ## Status
 
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
-  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination telemetry,
-  action masking / legality study, 75 tests, 10-seed benchmarks with t and
+  and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination diagnostics 2.0,
+  action masking / legality study, 82 tests, 10-seed benchmarks with t and
   bootstrap confidence intervals, IQM, performance profiles, compute-matched
   comparisons and plots, plus completed shaping, capacity/demand and
   grid/agent scaling sweeps (19 conditions, `benchmarks/SWEEPS.md`).
@@ -104,6 +104,20 @@
    (`--mask-actions`) improves every method: MAPPO `13.12 ± 0.01` / 100%
    success (37.5 steps), IPPO `13.34 ± 0.06` / 100%, QMIX `13.59 ± 0.19` /
    99.3%, all with zero blocked/invalid events (`benchmarks/MASKING.md`).
+8. **Coordination diagnostics 2.0 (done, 10 seeds × 50 episodes).**
+   `coopcity/diagnostics.py` + `scripts/analyze_runs.py` report deadlock/stall
+   flags, congestion heatmaps, per-shop service time, hoarding, delivery Gini
+   and per-step telemetry (`benchmarks/DIAGNOSTICS.md`, `diagnostics.json`,
+   `python_diagnostics.png`). Findings: reservation greedy has zero
+   deadlock/stall episodes; QMIX has the lowest learned deadlock rate (29.8%)
+   and spatially spread congestion, versus MAPPO 36.6% (hotspots at `(9,2)`,
+   `(6,8)`, `(3,8)`), VDN 51.4% (36.2% state cycles) and IPPO 62.0%. Delivery
+   Gini: VDN `0.164 ± 0.031` and QMIX `0.203 ± 0.020` vs MAPPO `0.346 ± 0.079`
+   and IPPO `0.498 ± 0.130` (reservation greedy `0.077 ± 0.059`, greedy
+   `0.254`). Learned policies leave 2.9–4.0 crates in trucks at episode end
+   (pickup utilisation 67–73%) vs reservation greedy 0.92 crates (89.8%);
+   shops `(10,4)` and `(4,10)` are served first, `(10,7)` and `(7,10)` are
+   bottlenecks.
 
 ## Resume / interview framing
 
@@ -128,7 +142,8 @@ Talking points:
   evaluation on held-out seeds; diagnosed the "policy collapses to staying"
   local optimum and fixed it with context features, pickup reward and
   target-set shaping.
-- **Rigor:** 75 unit tests (including statistics/reporting, masking and static
+- **Rigor:** 82 unit tests (including statistics/reporting, masking,
+  diagnostics and static
   Unity↔Python spec parity checks), fixed seeds, separated training/evaluation
   seeds, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
   performance profiles and compute-matched comparisons; baselines (random,
@@ -146,6 +161,11 @@ Talking points:
   showed train-time masking beats post-hoc masking and that conservative
   per-agent masks can break a centralised planner's joint plan
   (`benchmarks/MASKING.md`).
+- **Coordination diagnostics:** built diagnostics 2.0 (deadlock/stall/cycle
+  flags, congestion heatmaps, per-shop service time, hoarding, Gini, telemetry
+  export); identified PPO/VDN stall and cycling failure modes, chokepoint cells
+  and leftover-cargo hoarding, and quantified QMIX/VDN's better delivery
+  balance (`benchmarks/DIAGNOSTICS.md`).
 
 Possible interview question to prepare for: *"Does the centralised critic help
 here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM

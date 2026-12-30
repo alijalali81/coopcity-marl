@@ -299,6 +299,36 @@ as return. Reports are written to `benchmarks/SWEEPS.md`,
   `benchmarks/MASKING.md`, `benchmarks/masking_results.json` and
   `benchmarks/python_masking.png`.
 
+### Coordination diagnostics 2.0
+
+`coopcity/diagnostics.py` wraps the unmodified environment with read-only
+rollout analysis; the Unity parity contract is unchanged. Per episode it
+records:
+
+- **Deadlock / stall flags** (window default 20 steps): `stalled` = no
+  delivery for at least the window (or no delivery in the whole episode);
+  `frozen` = no truck moved and no delivery for the window; `state_cycle` =
+  the `(positions, cargo, demand)` state repeats; `deadlock` = any of those.
+  These are heuristic diagnostic flags, not proofs: long delivery gaps can be
+  travel time on the grid and a state repeat can be a single stay step.
+- **Congestion heatmaps**: per-cell truck occupancy after each step and per-cell
+  blocked-move attempts (failed moves 1–4 whose target is in bounds); out-of-
+  bounds attempts are counted in totals but not in the heatmap.
+- **Per-shop service time**: first step at which each shop's demand reaches
+  zero, fulfilled/unfulfilled episode counts, mean/median service step and mean
+  delivered crates per shop.
+- **Hoarding**: end-of-episode cargo (`hoarding = end_cargo > 0`), pickups,
+  cargo-steps, average cargo hold steps (`cargo_steps / pickups`), pickup
+  utilisation (`delivered / pickups`). Cargo conservation
+  (`pickups == delivered + end_cargo`) is asserted by tests.
+- **Delivery Gini**: Gini coefficient of crates delivered per truck; defined
+  as `0` when total deliveries are zero (matching `delivery_imbalance`).
+- **Telemetry export**: per-step records with actions, positions, cargo,
+  demand, remaining demand, reward, deliveries, pickups, blocked/invalid
+  counts and redundant shop visits. `scripts/analyze_runs.py` writes the
+  aggregate report and JSON (including a per-policy first-episode telemetry
+  sample) and can export every evaluated episode with `--telemetry-dir`.
+
 ### Benchmark statistics and reliability
 
 - `stats.py` implements dependency-free robust summaries used by
