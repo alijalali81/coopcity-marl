@@ -5,7 +5,8 @@
 - **M0 — Python digital twin (done).** Environment, baselines (random, greedy
   and reservation greedy), MAPPO/IPPO, QMIX/VDN, coordination diagnostics 2.0,
   action masking / legality study, M4-lite heterogeneous fleets and dynamic
-  demand (`benchmarks/M4_LITE.md`), 94 tests, 10-seed benchmarks with t and
+  demand (`benchmarks/M4_LITE.md`), HAPPO implementation and study runner/
+  reporter, 101 tests, 10-seed benchmarks with t and
   bootstrap confidence intervals, IQM, performance profiles, compute-matched
   comparisons and plots, plus completed shaping, capacity/demand and
   grid/agent scaling sweeps (19 conditions, `benchmarks/SWEEPS.md`).
@@ -34,20 +35,22 @@
   and 97.4% success and the shortest episodes (`45.9`/`50.7` steps). QMIX beats
   MAPPO on mean (`+1.08`, 95% bootstrap CI `[0.28, 2.45]`) and IQM
   (`+0.44 [0.23, 0.93]`) while using ~2.8× the wall-clock per environment step;
-  MAPPO vs IPPO is not resolved (`+0.23`, CI `[−1.35, +1.56]`). HAPPO for
-  heterogeneous fleets, MA-POCA in Unity (built into ML-Agents) and continuous
-  steering controllers for MADDPG/MATD3 remain.
+  MAPPO vs IPPO is not resolved (`+0.23`, CI `[−1.35, +1.56]`). HAPPO
+  (`coopcity/happo.py`, `--algo happo`) is now implemented for heterogeneous
+  fleets (`docs/design.md`); its study results go to `benchmarks/HAPPO.md`.
+  MA-POCA in Unity (built into ML-Agents) and continuous steering controllers
+  for MADDPG/MATD3 remain.
 - **M6 — Hierarchical coordination.** A dispatcher assigns shops to trucks
   while low-level policies navigate; compare against flat MAPPO and greedy
   dispatch.
 - **M7 — Visual observations.** Add a local grid/ray sensor in Unity and
   compare sample efficiency with the structured vector observation.
 
-**Next up:** M6 hierarchical coordination in the Python twin (dispatcher
-assigns shops to trucks while low-level policies navigate), followed by M5
-HAPPO for heterogeneous fleets and the joint-aware mask v2 / extra-seeds /
-demo refresh. Unity M1/M2/M3 and visual M7 remain blocked until the project
-can be opened in Unity 2023.2.
+**Next up:** finish the M5 HAPPO study and analysis, then M6 hierarchical
+coordination in the Python twin (dispatcher assigns shops to trucks while
+low-level policies navigate), followed by the joint-aware mask v2 /
+extra-seeds / demo refresh. Unity M1/M2/M3 and visual M7 are skipped until
+the project can be opened in Unity 2023.2.
 
 ## Immediate next experiments
 
@@ -166,8 +169,8 @@ Talking points:
   evaluation on held-out seeds; diagnosed the "policy collapses to staying"
   local optimum and fixed it with context features, pickup reward and
   target-set shaping.
-- **Rigor:** 94 unit tests (including statistics/reporting, masking,
-  diagnostics, M4-lite and static
+- **Rigor:** 101 unit tests (including statistics/reporting, masking,
+  diagnostics, M4-lite, HAPPO and static
   Unity↔Python spec parity checks), fixed seeds, separated training/evaluation
   seeds, 10-seed benchmarks with t and bootstrap confidence intervals, IQM,
   performance profiles and compute-matched comparisons; baselines (random,

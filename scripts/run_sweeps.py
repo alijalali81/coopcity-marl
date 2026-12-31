@@ -358,6 +358,7 @@ def _load_checkpoint_agent(checkpoint: Path):
     """Load a trained agent from a checkpoint, mirroring run_benchmarks.py."""
     import torch
 
+    from coopcity.happo import HAPPO
     from coopcity.mappo import MAPPO
     from coopcity.qmix import QMIX
 
@@ -367,6 +368,8 @@ def _load_checkpoint_agent(checkpoint: Path):
         agent_type = "qmix" if "vdn" in payload.get("config", {}) else "mappo"
     if agent_type in ("qmix", "vdn"):
         agent = QMIX.from_checkpoint(str(checkpoint), device="cpu")
+    elif agent_type == "happo":
+        agent = HAPPO.from_checkpoint(str(checkpoint), device="cpu")
     else:
         agent = MAPPO.from_checkpoint(str(checkpoint), device="cpu")
     return agent, payload

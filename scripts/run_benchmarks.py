@@ -168,6 +168,10 @@ def evaluate_runs(
                 agent_type = "qmix" if "vdn" in payload.get("config", {}) else "mappo"
             if agent_type in ("qmix", "vdn"):
                 agent = QMIX.from_checkpoint(checkpoint, device="cpu")
+            elif agent_type == "happo":
+                from coopcity.happo import HAPPO
+
+                agent = HAPPO.from_checkpoint(checkpoint, device="cpu")
             else:
                 agent = MAPPO.from_checkpoint(checkpoint, device="cpu")
             stats = _add_episode_ci(

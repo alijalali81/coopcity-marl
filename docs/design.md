@@ -163,6 +163,7 @@ were produced after this fix.
 | `env.py` | `CityConfig`, `CoopCityEnv`, map parsing, dynamics, rewards, ASCII render |
 | `baselines.py` | random policy, nearest-target greedy heuristic, and centralised reservation-greedy planner |
 | `mappo.py` | compact PyTorch MAPPO/IPPO: categorical actors, critic(s), categorical PPO, GAE |
+| `happo.py` | compact PyTorch HAPPO: per-agent categorical actors, global state critic, sequential multi-agent PPO updates |
 | `qmix.py` | compact PyTorch QMIX/VDN: per-agent Q-networks, monotonic mixer, replay buffer, target networks |
 | `train.py` | PPO and value-based training loops, deterministic evaluation, checkpointing, plots |
 | `stats.py` | dependency-free robust evaluation statistics: IQM, bootstrap CIs, probability of improvement, performance profiles, thresholds |
@@ -199,6 +200,30 @@ telemetry fields do not alter dynamics or the Unity parity contract.
   `ent_coef=0.01`, 4 epochs, minibatch 256, rollout 256 steps, `lr=3e-4`,
   gradient norm clip `0.5`.
 - Evaluation uses argmax actions (deterministic) on held-out reset seeds.
+
+### HAPPO trainer (M5)
+
+- `--algo happo` trains Heterogeneous-Agent PPO (Kuba et al., ICLR 2022) with
+  the same rollout, evaluation and checkpoint contract as MAPPO/IPPO.
+- Per-agent categorical actors (`35 → 128 → 128 → 6`; or `37` on heterogeneous
+  fleets) and one global state-value critic (`state_dim → 128 → 128 → 1`).
+  Actors are never parameter-shared.
+- Shared team GAE advantages are computed from the global critic and
+  normalised over the rollout. Each update draws a random permutation of
+  agents and sets the multi-agent factor `M = A`. Agents are updated
+  sequentially: agent `i_m` maximises the PPO-clip surrogate
+  `min(ratio * M, clip(ratio, 1±eps) * M)` with its own Adam optimizer and
+  entropy bonus; after the update, the factor is multiplied by that agent's
+  new/old policy ratio over the whole rollout before moving to agent `i_{m+1}`.
+- Optional conservative action masking (`--mask-actions`,
+  `HAPPOConfig.mask_actions`) masks logits during acting, minibatch updates
+  and the prefix-ratio recomputation used to propagate `M`.
+- The global critic is updated after all actor updates with the same PPO epochs
+  and minibatches. `HAPPO.update(..., order=...)` accepts an explicit agent
+  permutation for tests and diagnostics; production training draws one
+  permutation uniformly at random per update.
+- Checkpoints store `agent_type="happo"`, actors and critic state dicts and
+  `HAPPOConfig`; `HAPPO.from_checkpoint` mirrors the other agents.
 
 ### QMIX / VDN trainer
 
@@ -315,6 +340,15 @@ crates each) and `hetero_dynamic` (both), plus random, greedy and
 reservation-greedy baselines. Reports are written to `benchmarks/M4_LITE.md`,
 `benchmarks/m4_results.json` and `benchmarks/python_m4.png`.
 
+`scripts/run_happo.py` reuses those conditions and non-HAPPO checkpoints to
+evaluate HAPPO alongside MAPPO/IPPO/QMIX with the same protocol: 12 new HAPPO
+runs (4 conditions x seeds 0-2) are trained in `runs/m5_happo/` and the report
+is written to `benchmarks/HAPPO.md`, `benchmarks/happo_results.json` and
+`benchmarks/python_happo.png`. The `default` condition reuses the main
+benchmarks for MAPPO/IPPO/QMIX, and the other conditions reuse the M4-lite
+checkpoints, so all methods see identical evaluation episodes within a
+condition.
+
 ### Action masking and legality
 
 `coopcity/masking.py` adds a read-only legality layer over the unchanged
@@ -336,7 +370,8 @@ reservation-greedy baselines. Reports are written to `benchmarks/M4_LITE.md`,
   stay-fallback masking can therefore degrade a centralised planner such as
   `reservation_greedy_action`.
 - Training integration: `--mask-actions` sets `MAPPOConfig.mask_actions` /
-  `QMIXConfig.mask_actions`. MAPPO/IPPO mask logits before sampling and in
+  `HAPPOConfig.mask_actions` / `QMIXConfig.mask_actions`. MAPPO/IPPO (and
+  HAPPO, including its prefix-ratio recomputation) mask logits before sampling and in
   every PPO update path (shared or per-agent actor), recording masks in the
   rollout buffer and rejecting mixed masked/unmasked batches; QMIX/VDN apply
   masked epsilon-greedy exploration and mask the next-action maximisation in

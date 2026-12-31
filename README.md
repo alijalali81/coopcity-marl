@@ -131,6 +131,9 @@ talking points).
   centralised reservation-aware greedy planner.
 - `mappo.py`: compact PyTorch MAPPO/IPPO with categorical actors, centralised
   or local critics, GAE, PPO clipping, entropy bonus, checkpointing.
+- `happo.py`: compact PyTorch HAPPO (Heterogeneous-Agent PPO) with per-agent
+  actors, a global state-value critic, sequential multi-agent PPO updates and
+  checkpointing.
 - `qmix.py`: compact PyTorch QMIX/VDN with per-agent Q-networks, monotonic
   hyper-network mixer (or additive VDN mixer), replay buffer, double-Q targets
   and target networks.
@@ -167,10 +170,14 @@ talking points).
   heterogeneous-fleet and dynamic-demand study; writes
   `benchmarks/M4_LITE.md`, `benchmarks/m4_results.json` and
   `benchmarks/python_m4.png`.
+- `scripts/run_happo.py`: resumable runner (12 HAPPO runs) and reporter for
+  the M5 HAPPO study against MAPPO/IPPO/QMIX and baselines; writes
+  `benchmarks/HAPPO.md`, `benchmarks/happo_results.json` and
+  `benchmarks/python_happo.png`.
 - `tests/`: unit tests (environment, city presets and context ablation,
-  MAPPO/IPPO, QMIX/VDN, action masking and the legality study, coordination
-  diagnostics, M4-lite heterogeneous fleets/dynamic demand, statistics,
-  benchmark and sweep reporting, Python↔Unity spec parity).
+  MAPPO/IPPO, HAPPO, QMIX/VDN, action masking and the legality study,
+  coordination diagnostics, M4-lite heterogeneous fleets/dynamic demand,
+  statistics, benchmark and sweep reporting, Python↔Unity spec parity).
 
 **Committed research artifacts**
 
@@ -188,6 +195,9 @@ talking points).
 - `benchmarks/M4_LITE.md`, `benchmarks/m4_results.json`,
   `benchmarks/python_m4.png` — M4-lite heterogeneous fleet and dynamic demand
   study.
+- `benchmarks/HAPPO.md`, `benchmarks/happo_results.json`,
+  `benchmarks/python_happo.png` — M5 HAPPO study on homogeneous and
+  heterogeneous tasks.
 
 ## Repository layout
 
@@ -246,7 +256,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 
-# Run the test suite (94 tests, ~8 s on CPU).
+# Run the test suite (101 tests, ~8 s on CPU).
 python3 -m unittest discover -s tests -v
 
 # Evaluate the random, greedy and reservation-greedy baselines.
@@ -271,6 +281,10 @@ python3 -m coopcity.train --algo mappo --updates 1500 --seed 0 \
 python3 -m coopcity.train --algo qmix --updates 1500 --seed 0 \
   --save-dir runs/qmix_seed0
 
+# Train one HAPPO run (per-agent actors, sequential multi-agent updates).
+python3 -m coopcity.train --algo happo --updates 1500 --seed 0 \
+  --save-dir runs/happo_seed0
+
 # Train all benchmark runs and rebuild benchmarks/ (serial, longer).
 bash scripts/run_all.sh
 
@@ -286,6 +300,11 @@ python3 scripts/run_masking.py report
 # reuses the main default checkpoints) and rebuild the M4-lite report.
 python3 scripts/run_m4_lite.py run --jobs 6
 python3 scripts/run_m4_lite.py report
+
+# Train HAPPO on the four M4-lite conditions (resumable; 12 jobs) and rebuild
+# the M5 HAPPO comparison report (reuses MAPPO/IPPO/QMIX checkpoints).
+python3 scripts/run_happo.py run --jobs 6
+python3 scripts/run_happo.py report
 
 # Coordination diagnostics 2.0 over the 10-seed runs and baselines; optionally
 # export per-episode per-step telemetry JSON.
@@ -924,7 +943,7 @@ authoring environment; treat first-open verification as part of the work.
 python3 -m unittest discover -s tests -v
 ```
 
-Current status: **94 tests pass** (~8 s on CPU).
+Current status: **101 tests pass** (~10 s on CPU).
 
 - `tests/test_env.py` — reset shapes and determinism, map/entity validity,
   blocked moves into buildings, pickup/capacity/delivery rewards, invalid
@@ -937,6 +956,11 @@ Current status: **94 tests pass** (~8 s on CPU).
   deterministic argmax, parameter updates with finite losses, shared-actor/local
   critic configuration, checkpoint round-trip, end-to-end 2-update smoke tests
   for both MAPPO and IPPO including JSON metrics and final evaluation keys.
+- `tests/test_happo.py` — per-agent actor/global critic shapes, masked acting,
+  finite sequential updates, agent-order sensitivity and validation,
+  checkpoint round-trip through the shared loader, HAPPO trainer smoke tests
+  with and without masking, resumable study jobs and a real-checkpoint report
+  test.
 - `tests/test_qmix.py` — VDN sum and QMIX monotonicity, replay-buffer wrap and
   sampling shapes, deterministic argmax, finite update loss/parameter changes
   and target sync, checkpoint round-trip, epsilon schedule, and end-to-end
@@ -1072,15 +1096,15 @@ and likely interview questions. A concise description you can adapt:
 
 > Built **CoopCity**, a Unity ML-Agents cooperative city-logistics simulation
 > with shared group rewards, a procedural C# scene builder and a matching
-> Python digital twin. Implemented from-scratch PyTorch MAPPO/IPPO and QMIX/VDN
-> with GAE, PPO clipping, replay and monotonic value mixing; diagnosed and fixed
+> Python digital twin. Implemented from-scratch PyTorch MAPPO/IPPO, HAPPO and
+> QMIX/VDN with GAE, PPO clipping, replay and monotonic value mixing; diagnosed and fixed
 > a policy-collapse local optimum through observation/reward design; added
 > coordination telemetry (blocked moves, redundant shop visits, delivery
 > imbalance); and built a reproducible 10-seed benchmark with t and bootstrap
 > confidence intervals, IQM, performance profiles, compute-matched comparisons,
 > random/greedy/reservation-greedy baselines, action-masking study,
 > coordination diagnostics 2.0 (deadlocks, congestion, hoarding, Gini,
-> telemetry), M4-lite heterogeneous-fleet/dynamic-demand study, 94 unit tests
+> telemetry), M4-lite heterogeneous-fleet/dynamic-demand study, 101 unit tests
 > and plots.
 
 ## License

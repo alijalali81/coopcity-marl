@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Train MAPPO, IPPO, QMIX or VDN on CoopCity and evaluate deterministic policies.
+"""Train MAPPO, IPPO, HAPPO, QMIX or VDN on CoopCity and evaluate deterministic policies.
 
 Examples::
 
     python3 -m coopcity.train --algo mappo --updates 300 --seed 0
     python3 -m coopcity.train --algo ippo --updates 300 --seed 0 --save-dir runs/ippo_s0
+    python3 -m coopcity.train --algo happo --updates 300 --seed 0
     python3 -m coopcity.train --algo qmix --updates 300 --seed 0
     python3 -m coopcity.train --algo vdn --updates 300 --seed 0
 
@@ -31,6 +32,7 @@ from .env import (
     CoopCityEnv,
     city_preset_kwargs,
 )
+from .happo import HAPPO, HAPPOConfig
 from .mappo import MAPPO, MAPPOConfig, RolloutBuffer
 from .masking import action_mask
 from .qmix import QMIX, QMIXConfig, QMIXReplayBuffer
@@ -251,25 +253,45 @@ def train(args: argparse.Namespace) -> dict:
     env = CoopCityEnv(env_cfg)
     lr = float(args.lr) if getattr(args, "lr", None) is not None else 3e-4
     mask_actions = bool(getattr(args, "mask_actions", False))
-    cfg = MAPPOConfig(
-        num_agents=env.num_agents,
-        obs_dim=env.obs_dim,
-        state_dim=env.state_dim,
-        n_actions=NUM_ACTIONS,
-        hidden=args.hidden,
-        gamma=args.gamma,
-        gae_lambda=args.gae_lambda,
-        clip_coef=args.clip_coef,
-        ent_coef=args.ent_coef,
-        lr=lr,
-        rollout_steps=args.rollout_steps,
-        ppo_epochs=args.ppo_epochs,
-        minibatch_size=args.minibatch_size,
-        centralized_critic=(args.algo == "mappo"),
-        share_actor=args.share_actor,
-        mask_actions=mask_actions,
-    )
-    agent = MAPPO(cfg, device=args.device)
+    algo = str(args.algo)
+    if algo == "happo":
+        cfg = HAPPOConfig(
+            num_agents=env.num_agents,
+            obs_dim=env.obs_dim,
+            state_dim=env.state_dim,
+            n_actions=NUM_ACTIONS,
+            hidden=args.hidden,
+            gamma=args.gamma,
+            gae_lambda=args.gae_lambda,
+            clip_coef=args.clip_coef,
+            ent_coef=args.ent_coef,
+            lr=lr,
+            rollout_steps=args.rollout_steps,
+            ppo_epochs=args.ppo_epochs,
+            minibatch_size=args.minibatch_size,
+            mask_actions=mask_actions,
+        )
+        agent = HAPPO(cfg, device=args.device)
+    else:
+        cfg = MAPPOConfig(
+            num_agents=env.num_agents,
+            obs_dim=env.obs_dim,
+            state_dim=env.state_dim,
+            n_actions=NUM_ACTIONS,
+            hidden=args.hidden,
+            gamma=args.gamma,
+            gae_lambda=args.gae_lambda,
+            clip_coef=args.clip_coef,
+            ent_coef=args.ent_coef,
+            lr=lr,
+            rollout_steps=args.rollout_steps,
+            ppo_epochs=args.ppo_epochs,
+            minibatch_size=args.minibatch_size,
+            centralized_critic=(algo == "mappo"),
+            share_actor=args.share_actor,
+            mask_actions=mask_actions,
+        )
+        agent = MAPPO(cfg, device=args.device)
     buffer = RolloutBuffer(cfg.rollout_steps, cfg.num_agents, cfg.obs_dim, cfg.state_dim)
 
     save_dir = (
@@ -588,7 +610,9 @@ def _parse_int_tuple(value: str) -> tuple[int, ...]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--algo", choices=["mappo", "ippo", "qmix", "vdn"], default="mappo"
+        "--algo",
+        choices=["mappo", "ippo", "happo", "qmix", "vdn"],
+        default="mappo",
     )
     p.add_argument("--updates", type=int, default=300)
     p.add_argument("--rollout-steps", type=int, default=256)
