@@ -28,29 +28,31 @@
   `hetero`, 100% on `dynamic` and 74% on `hetero_dynamic`. Remaining full-M4
   items: multi-step production (parts → assembly → goods), warehouses as
   intermediate storage and multiple goods types.
-- **M5 — More algorithms (partially done).** QMIX/VDN on the discrete twin are
+- **M5 — More algorithms (HAPPO done).** QMIX/VDN on the discrete twin are
   implemented with a normalised monotonic mixer, replay buffer and a 10-seed
   benchmark: QMIX return `13.06 ± 0.24` (bootstrap 95% CI `[12.89, 13.18]`,
   IQM `13.09 [13.04, 13.21]`), VDN `12.58 ± 0.43` (median `12.77`), with 99.2%
   and 97.4% success and the shortest episodes (`45.9`/`50.7` steps). QMIX beats
   MAPPO on mean (`+1.08`, 95% bootstrap CI `[0.28, 2.45]`) and IQM
   (`+0.44 [0.23, 0.93]`) while using ~2.8× the wall-clock per environment step;
-  MAPPO vs IPPO is not resolved (`+0.23`, CI `[−1.35, +1.56]`). HAPPO
-  (`coopcity/happo.py`, `--algo happo`) is now implemented for heterogeneous
-  fleets (`docs/design.md`); its study results go to `benchmarks/HAPPO.md`.
-  MA-POCA in Unity (built into ML-Agents) and continuous steering controllers
-  for MADDPG/MATD3 remain.
+  MAPPO vs IPPO is not resolved (`+0.23`, CI `[−1.35, +1.56]`). **HAPPO**
+  (`coopcity/happo.py`, `--algo happo`) is implemented with per-agent actors,
+  a global critic and sequential multi-agent PPO updates; its 3-seed study
+  (`benchmarks/HAPPO.md`) shows 100% on `default` (`12.80 ± 0.05`) and 92% on
+  `dynamic` (`15.41 ± 0.40`, vs MAPPO 48%/IPPO 15.3%/QMIX 96%), but only
+  18.7% on `hetero` and 6.7% on `hetero_dynamic` (QMIX 100%/94%). MA-POCA in
+  Unity (built into ML-Agents) and continuous steering controllers for
+  MADDPG/MATD3 remain.
 - **M6 — Hierarchical coordination.** A dispatcher assigns shops to trucks
   while low-level policies navigate; compare against flat MAPPO and greedy
   dispatch.
 - **M7 — Visual observations.** Add a local grid/ray sensor in Unity and
   compare sample efficiency with the structured vector observation.
 
-**Next up:** finish the M5 HAPPO study and analysis, then M6 hierarchical
-coordination in the Python twin (dispatcher assigns shops to trucks while
-low-level policies navigate), followed by the joint-aware mask v2 /
-extra-seeds / demo refresh. Unity M1/M2/M3 and visual M7 are skipped until
-the project can be opened in Unity 2023.2.
+**Next up:** M6 hierarchical coordination in the Python twin (dispatcher
+assigns shops to trucks while low-level policies navigate), followed by the
+joint-aware mask v2 / extra-seeds / demo refresh. Unity M1/M2/M3 and visual
+M7 are skipped until the project can be opened in Unity 2023.2.
 
 ## Immediate next experiments
 
@@ -145,6 +147,15 @@ the project can be opened in Unity 2023.2.
    shared-parameter PPO does not exploit fleet heterogeneity. The default
    12x12 configuration remains bit-identical (verified by deterministic
    snapshot hashes), and `greedy_action` is untouched for Unity parity.
+10. **M5 HAPPO study (done, 3 seeds).** `coopcity/happo.py` and
+    `scripts/run_happo.py` compare HAPPO against MAPPO/IPPO/QMIX on the four
+    M4-lite conditions (`benchmarks/HAPPO.md`). HAPPO reaches 100% success /
+    `12.80 ± 0.05` on `default` and 92% / `15.41 ± 0.40` on `dynamic` (far
+    above MAPPO 48% and IPPO 15.3%, near QMIX 96%), but only 18.7% success on
+    `hetero` and 6.7% on `hetero_dynamic` (MAPPO/IPPO 0% combined; QMIX
+    100%/94%). Sequential per-agent PPO updates help when demand changes
+    mid-episode but still fail to coordinate heterogeneous capacities/speeds;
+    value factorization remains required for the combined task.
 
 ## Resume / interview framing
 
@@ -199,6 +210,10 @@ Talking points:
   arrival-aware diagnostics; verified default bit-identical parity; showed
   QMIX stays robust (94–100% success) while PPO collapses on the combined
   task (`benchmarks/M4_LITE.md`).
+- **HAPPO (M5):** implemented sequential heterogeneous-agent PPO from scratch
+  with a propagated multi-agent ratio factor; HAPPO matches QMIX/MAPPO on the
+  default task, rescues dynamic demand (92% vs MAPPO 48%/IPPO 15%), but still
+  fails on heterogeneous fleets and the combined task (`benchmarks/HAPPO.md`).
 
 Possible interview question to prepare for: *"Does the centralised critic help
 here?"* Answer: not demonstrably at 10 seeds. MAPPO has a higher median/IQM

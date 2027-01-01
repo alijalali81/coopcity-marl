@@ -870,6 +870,46 @@ plots are in [`benchmarks/M4_LITE.md`](benchmarks/M4_LITE.md),
   but fine-grained ordering among QMIX variants should be confirmed with more
   seeds.
 
+### M5: HAPPO on homogeneous and heterogeneous tasks
+
+`coopcity/happo.py` implements Heterogeneous-Agent PPO (`--algo happo`):
+per-agent categorical actors and one global state-value critic; each update
+draws a random permutation of agents, updates them sequentially with the
+PPO-clip surrogate using a multi-agent factor `M`, and multiplies `M` by the
+just-updated agent's new/old policy ratio before moving to the next agent.
+`scripts/run_happo.py` trains 12 HAPPO runs on the four M4-lite conditions
+(seeds 0–2, 1,500 × 256 steps, 50 held-out episodes) and compares them against
+the reused MAPPO/IPPO/QMIX checkpoints and baselines. Full tables and plots are
+in [`benchmarks/HAPPO.md`](benchmarks/HAPPO.md),
+[`benchmarks/happo_results.json`](benchmarks/happo_results.json) and
+`benchmarks/python_happo.png`.
+
+| Condition | HAPPO success / return | MAPPO | IPPO | QMIX |
+|---|---:|---:|---:|---:|
+| `default` | **100.0% / `12.80 ± 0.05`** | 99.3% / `12.70` | 84.7% / `11.12` | 99.3% / `13.07` |
+| `hetero` | 18.7% / `3.28 ± 3.76` | 33.3% / `8.67` | 33.3% / `6.44` | **100% / `13.41`** |
+| `dynamic` | **92.0% / `15.41 ± 0.40`** | 48.0% / `11.30` | 15.3% / `8.58` | 96.0% / `16.15` |
+| `hetero_dynamic` | 6.7% / `5.48 ± 1.57` | 0.0% / `1.94` | 0.0% / `4.80` | **94.0% / `16.31`** |
+
+- **HAPPO fixes the PPO dynamic-demand failure.** On `default` it matches
+  MAPPO/QMIX with 100% success and the lowest variance (`±0.05`). With dynamic
+  demand it keeps 92% success and 99.2% delivered (`15.41 ± 0.40`), far above
+  MAPPO’s 48% and IPPO’s 15.3% and within reach of QMIX (96% / `16.15`).
+  Sequential per-agent updates let later agents react to earlier policy
+  changes, which appears to matter most when shops re-open mid-episode.
+- **Per-agent actors alone do not solve fleet heterogeneity.** HAPPO is worse
+  than MAPPO/IPPO on `hetero` (18.7% success vs 33.3%) and only slightly
+  better on `hetero_dynamic` (6.7% vs 0%), still far below QMIX’s 94%. The
+  heterogeneous capacities/speeds create distinct per-agent dynamics that the
+  on-policy PPO family struggles to coordinate even with independent actors;
+  value factorization remains the only learned method that solves `hetero`.
+- **Reservation greedy remains the strongest non-learned planner** (100% on
+  `default`/`hetero`/`dynamic`, 74% on `hetero_dynamic`), while QMIX is the
+  only learned method that completes the combined task reliably.
+- **Three seeds.** All M5 intervals use seeds 0–2 and are broad; the dynamic
+  gain and heterogeneous failure are clear, but fine-grained ranking among
+  QMIX/HAPPO variants needs more seeds.
+
 ## Unity ML-Agents training
 
 `config/coopcity_ppo.yaml` trains the `CoopCityTruck` behavior with PPO:
@@ -1074,10 +1114,10 @@ Core references:
   product-set mask guarantees zero penalties but rejects some jointly legal
   moves (it hurts reservation greedy under post-hoc masking), and Unity does
   not apply it; its measured gains are on 3 training seeds in the Python twin.
-- **M4-lite extensions are Python-only.** Heterogeneous capacities/speeds and
-  dynamic demand arrivals are not implemented in the Unity scene yet; the
-  M4-lite study uses 3 seeds and 50 held-out episodes per condition, so its
-  confidence intervals are correspondingly wide.
+- **M4-lite/M5 extensions are Python-only.** Heterogeneous capacities/speeds,
+  dynamic demand arrivals and HAPPO are not implemented in the Unity scene
+  yet; the M4-lite and HAPPO studies use 3 seeds and 50 held-out episodes per
+  condition, so their confidence intervals are correspondingly wide.
 - **Reward shaping.** Shaping and pickup rewards were chosen after diagnosing
   the stay-still local optimum. The shaping/context ablation in
   [`benchmarks/SWEEPS.md`](benchmarks/SWEEPS.md) shows the context features and
